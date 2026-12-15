@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
 
 #
-# Copyright (C) 2022 Nethesis S.r.l.
+# Copyright (C) 2026 Genius Dynamics
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 
-import sys
+# Core restore drops state/environment (it holds the new module identity);
+# copy our non-secret settings from the saved environment passed in the
+# restore request. Secrets come back from state/passwords.env in the backup.
+
 import json
+import sys
+
 import agent
+import github_runner_conf as conf
 
 request = json.load(sys.stdin)
-
-original_environment = request['environment']
-
-for evar in [
-        "TRAEFIK_HOST",
-        "TRAEFIK_HTTP2HTTPS",
-    ]:
-    agent.set_env(evar, original_environment[evar])
-
-agent.dump_env()
+original = request.get("environment") or {}
+updates = {}
+for key in conf.ENV_KEYS:
+    if key in original:
+        updates[key] = str(original[key])
+if updates:
+    agent.mset_env(updates)

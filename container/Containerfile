@@ -1,0 +1,88 @@
+#
+# Copyright (C) 2026 Genius Dynamics
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# GitHub Actions runner workload image (github-runner-app).
+#
+# Built by build-images.sh and referenced by the module image label
+# org.nethserver.images. Runs as unprivileged UID 1000 (runner); the module
+# user namespace maps it to the NS8 module user via --userns=keep-id.
+#
+# Runner version and both linux checksums come from the official release:
+#   https://github.com/actions/runner/releases/tag/v2.339.0
+# Keep RUNNER_VERSION and RUNNER_SHA256_* in sync when updating.
+#
+
+FROM docker.io/library/ubuntu:24.04
+
+ARG RUNNER_VERSION=2.339.0
+ARG RUNNER_SHA256_X64=f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599
+ARG RUNNER_SHA256_ARM64=e129f0ffb318df105d5bfe077981e1e064fda500be5e9f115574f490d0e21429
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    RUNNER_MANUALLY_TRAP_SIG=1 \
+    ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT=1 \
+    RUNNER_TOOL_CACHE=/home/runner/_work/_tool
+
+# Base tools, runner runtime libraries, and Docker CLI + Buildx plugin.
+# The Docker CLI talks to the module user's rootless Podman socket when
+# expose_podman_socket is enabled (DOCKER_HOST=/var/run/docker.sock).
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        git \
+        jq \
+        libatomic1 \
+        libicu74 \
+        libkrb5-3 \
+        liblttng-ust1t64 \
+        libssl3t64 \
+        procps \
+        sudo \
+        tar \
+        unzip \
+        zip \
+        zlib1g \
+        zstd; \
+    install -m 0755 -d /etc/apt/keyrings; \
+    curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc; \
+    chmod a+r /etc/apt/keyrings/docker.asc; \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" > /etc/apt/sources.list.d/docker.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends docker-ce-cli docker-buildx-plugin; \
+    rm -rf /var/lib/apt/lists/*
+
+# Ubuntu 24.04 ships an 'ubuntu' user with UID 1000: remove it so the runner
+# owns UID 1000 (the UID mapped to the NS8 module user by keep-id).
+RUN set -eux; \
+    userdel -r ubuntu 2>/dev/null || true; \
+    useradd -m -u 1000 -s /bin/bash runner; \
+    echo "runner ALL=(ALL) NOPASSWD: /usr/bin/chown" > /etc/sudoers.d/runner-chown; \
+    chmod 0440 /etc/sudoers.d/runner-chown
+
+WORKDIR /home/runner
+
+# Download and verify the pinned GitHub Actions runner release.
+RUN set -eux; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+        amd64) runner_arch=x64; sha256="$RUNNER_SHA256_X64" ;; \
+        arm64) runner_arch=arm64; sha256="$RUNNER_SHA256_ARM64" ;; \
+        *) echo "Unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o actions-runner.tar.gz \
+        "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-${runner_arch}-${RUNNER_VERSION}.tar.gz"; \
+    echo "${sha256}  actions-runner.tar.gz" | sha256sum -c -; \
+    tar xzf actions-runner.tar.gz; \
+    rm actions-runner.tar.gz; \
+    ./bin/installdependencies.sh; \
+    apt-get purge -y --auto-remove >/dev/null 2>&1 || true; \
+    rm -rf /var/lib/apt/lists/*; \
+    chown -R runner:runner /home/runner
+
+COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
+
+USER runner
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

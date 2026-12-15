@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+
+#
+# Copyright (C) 2026 Genius Dynamics
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+# Purge the persistent runner-cache and runner-buildcache volumes and prune
+# unused images of this module user's rootless Podman storage. podman unshare
+# maps the user namespace so files owned by sub-UIDs (created inside CI jobs)
+# can be removed without root.
+
+import json
+import subprocess
+import sys
+
+VOLUMES = ["runner-cache", "runner-buildcache"]
+
+_ = json.load(sys.stdin)
+cleared = []
+errors = []
+
+for vol in VOLUMES:
+    try:
+        inspect = subprocess.run(
+            ["podman", "volume", "inspect", "--format", "{{.Mountpoint}}", vol],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
+    except Exception as exc:  # noqa: BLE001
+        errors.append("inspect %s: %s" % (vol, exc))
+        continue
+    if inspect.returncode != 0:
+        # Volume has not been created yet (runner never started)
+        continue
+    mountpoint = inspect.stdout.strip()
+    if not mountpoint:
+        continue
+    try:
+        wipe = subprocess.run(
+            [
+                "podman", "unshare", "find", mountpoint,
+                "-mindepth", "1", "-maxdepth", "1",
+                "-exec", "rm", "-rf", "--", "{}", "+",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=120,
+        )
+    except Exception as exc:  # noqa: BLE001
+        errors.append("clear %s: %s" % (vol, exc))
+        continue
+    if wipe.returncode != 0:
+        errors.append("clear %s: %s" % (vol, (wipe.stderr or "").strip()[:300]))
+    else:
+        cleared.append(vol)
+
+pruned_images = False
+try:
+    prune = subprocess.run(
+        # Dangling images only: keep the pinned runner image and tagged base
+        # images cached for the next ephemeral start.
+        ["podman", "image", "prune", "--force"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=180,
+    )
+    pruned_images = prune.returncode == 0
+    if prune.returncode != 0:
+        errors.append("prune images: %s" % ((prune.stderr or "").strip()[:300]))
+except Exception as exc:  # noqa: BLE001
+    errors.append("prune images: %s" % exc)
+
+json.dump(
+    {
+        "cleared_volumes": cleared,
+        "pruned_images": pruned_images,
+        "errors": errors,
+    },
+    fp=sys.stdout,
+)

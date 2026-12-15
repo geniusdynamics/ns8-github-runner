@@ -1,19 +1,21 @@
 {
-  "name": "kickstart",
+  "name": "github-runner",
   "description": {
-    "en": "My kickstart module"
+    "en": "Ephemeral, rootless GitHub Actions runner with isolated instances, JIT registration, optional Podman socket access and persistent local caches."
   },
-  "categories": [],
+  "categories": [
+    "system"
+  ],
   "authors": [
     {
-      "name": "Name Surname",
-      "email": "author@yourmail.org"
+      "name": "Genius Dynamics",
+      "email": "support@genius.ke"
     }
   ],
   "docs": {
-    "documentation_url": "https://docs.kickstart.com/",
-    "bug_url": "https://github.com/NethServer/dev",
-    "code_url": "https://github.com/author/ns8-kickstart"
+    "documentation_url": "https://github.com/geniusdynamics/ns8-github-runner#readme",
+    "bug_url": "https://github.com/geniusdynamics/ns8-github-runner/issues",
+    "code_url": "https://github.com/geniusdynamics/ns8-github-runner"
   },
-  "source": "ghcr.io/nethserver/kickstart"
+  "source": "ghcr.io/geniusdynamics/github-runner"
 }

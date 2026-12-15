@@ -1,35 +1,124 @@
 {
     "$schema": "http://json-schema.org/draft-07/schema#",
-    "title": "Configure kickstart",
-    "$id": "http://nethserver.org/json-schema/task/input/kickstart/configure-module",
-    "description": "Configure kickstart",
+    "title": "Configure github-runner",
+    "$id": "http://nethserver.org/json-schema/task/input/github-runner/configure",
+    "description": "Configure an ephemeral NS8 GitHub Actions runner instance",
     "examples": [
         {
-            "host": "kickstart.domain.org",
-            "http2https": true,
-            "lets_encrypt": true
+            "github_url": "https://github.com/geniusdynamics/ns8-github-runner",
+            "auth_mode": "pat",
+            "github_pat": "github_pat_...",
+            "runner_name": "",
+            "runner_labels": "self-hosted,linux,x64,ns8",
+            "runner_group_id": 1,
+            "expose_podman_socket": false,
+            "job_memory_limit": "4g",
+            "job_cpu_limit": "2",
+            "shm_size_mb": 512,
+            "cache_max_gb": 15
+        },
+        {
+            "github_url": "https://github.com/geniusdynamics",
+            "auth_mode": "app",
+            "github_app_id": "123456",
+            "github_app_installation_id": "78901234",
+            "github_app_private_key": "-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----\n",
+            "runner_labels": "self-hosted,linux,x64,ns8",
+            "runner_group_id": 1,
+            "expose_podman_socket": true,
+            "job_memory_limit": "8g",
+            "job_cpu_limit": "4",
+            "shm_size_mb": 1024,
+            "cache_max_gb": 25
         }
     ],
     "type": "object",
     "required": [
-        "host"
+        "github_url",
+        "auth_mode"
     ],
+    "additionalProperties": false,
     "properties": {
-        "host": {
+        "github_url": {
             "type": "string",
-            "description": "Host name for the application, like 'kickstart.domain.org'",
-            "format": "hostname",
-            "pattern": "\\."
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "GitHub repository URL (https://github.com/owner/repo) or organization URL (https://github.com/org). GitHub Enterprise Server URLs are supported."
         },
-        "lets_encrypt": {
-            "type": "boolean",
-            "title": "Let's Encrypt certificate",
-            "description": "Request a valid Let's Encrypt certificate."
+        "auth_mode": {
+            "type": "string",
+            "enum": ["pat", "app"],
+            "description": "Authentication mode: pat (Fine-grained Personal Access Token) or app (GitHub App installation)"
         },
-        "http2https": {
+        "github_pat": {
+            "type": "string",
+            "maxLength": 512,
+            "description": "Fine-grained PAT with Administration: Read & Write (repository runners) or Self-hosted runners: Read & Write (organization runners). Leave empty to keep the stored token."
+        },
+        "github_app_id": {
+            "type": "string",
+            "maxLength": 20,
+            "pattern": "^[0-9]*$",
+            "description": "GitHub App ID"
+        },
+        "github_app_installation_id": {
+            "type": "string",
+            "maxLength": 20,
+            "pattern": "^[0-9]*$",
+            "description": "GitHub App installation ID"
+        },
+        "github_app_private_key": {
+            "type": "string",
+            "maxLength": 20000,
+            "description": "GitHub App private key in PEM format (leave empty to keep the stored key)"
+        },
+        "runner_name": {
+            "type": "string",
+            "maxLength": 100,
+            "description": "Optional base runner name; a unique suffix is appended for every ephemeral runner"
+        },
+        "runner_labels": {
+            "type": "string",
+            "maxLength": 512,
+            "description": "Comma-separated custom labels (self-hosted is added if missing)"
+        },
+        "runner_group_id": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100000,
+            "default": 1,
+            "description": "Runner group ID (organizations; default 1)"
+        },
+        "expose_podman_socket": {
             "type": "boolean",
-            "title": "HTTP to HTTPS redirection",
-            "description": "Redirect all the HTTP requests to HTTPS"
+            "default": false,
+            "description": "Mount this module's rootless Podman socket as /var/run/docker.sock in jobs (only for trusted workflows)"
+        },
+        "job_memory_limit": {
+            "type": "string",
+            "maxLength": 32,
+            "pattern": "^([0-9]+[bkmgtBKMGT]?)?$",
+            "description": "Memory limit of the runner container (e.g. 4g); empty means unlimited"
+        },
+        "job_cpu_limit": {
+            "type": "string",
+            "maxLength": 16,
+            "pattern": "^([0-9]+(\\.[0-9]+)?)?$",
+            "description": "CPU limit of the runner container (e.g. 2 or 1.5); empty means unlimited"
+        },
+        "shm_size_mb": {
+            "type": "integer",
+            "minimum": 64,
+            "maximum": 16384,
+            "default": 512,
+            "description": "Shared memory (/dev/shm) size in MiB for the runner container"
+        },
+        "cache_max_gb": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000,
+            "default": 15,
+            "description": "Maximum BuildKit cache size in GiB pruned before each job (0 disables pruning)"
         }
     }
 }

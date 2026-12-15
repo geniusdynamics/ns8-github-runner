@@ -1,26 +1,125 @@
 #!/usr/bin/env python3
 
 #
-# Copyright (C) 2022 Nethesis S.r.l.
+# Copyright (C) 2026 Genius Dynamics
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 
-#
-# Read configuration
-#
+# Return non-secret settings plus boolean secret flags, service state and
+# live cache disk usage. Secrets never leave state/passwords.env.
 
-import os
-import sys
 import json
-import agent
+import subprocess
+import sys
 
-# Prepare return variable
-config = {}
+import github_runner_conf as conf
 
-# Read current configuration from the environment file
-config["host"] = os.getenv("TRAEFIK_HOST","")
-config["http2https"] = os.getenv("TRAEFIK_HTTP2HTTPS") == "True"
-config["lets_encrypt"] = agent.get_route(os.environ['MODULE_ID']).get('lets_encrypt', False)
+base = conf.state_dir()
+env = conf.load_environment(base)
+secrets = conf.load_secrets(base)
+settings = conf.display_settings(env)
 
-# Dump the configuration to stdout
+
+def service_info():
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "is-active", "github-runner.service"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=5,
+        )
+        lines = (proc.stdout or "").strip().splitlines()
+        state = lines[0].strip() if lines else "unknown"
+        return state, state == "active"
+    except Exception:
+        return "unknown", False
+
+
+def volume_size_mb(name):
+    try:
+        inspect = subprocess.run(
+            ["podman", "volume", "inspect", "--format", "{{.Mountpoint}}", name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+        )
+        if inspect.returncode != 0:
+            return 0
+        mountpoint = inspect.stdout.strip()
+        if not mountpoint:
+            return 0
+        # du inside podman unshare sees files owned by mapped sub-UIDs too.
+        du = subprocess.run(
+            ["podman", "unshare", "du", "-sm", mountpoint],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
+        if du.returncode != 0:
+            return 0
+        fields = du.stdout.strip().split()
+        if fields and fields[0].isdigit():
+            return int(fields[0])
+    except Exception:
+        pass
+    return 0
+
+
+def last_error_text():
+    path = base / "last-error"
+    try:
+        if path.exists():
+            return path.read_text(encoding="utf-8", errors="replace").strip()[:2000]
+    except OSError:
+        pass
+    return ""
+
+
+def jit_status():
+    path = base / "jit-status.json"
+    try:
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+service_state, service_active = service_info()
+tool_cache_mb = volume_size_mb("runner-cache")
+build_cache_mb = volume_size_mb("runner-buildcache")
+jit = jit_status()
+
+config = {
+    "github_url": settings["github_url"],
+    "scope": settings["scope"],
+    "auth_mode": settings["auth_mode"],
+    "has_pat": bool(conf.clean_token(secrets.get("GITHUB_PAT", ""))),
+    "github_app_id": settings["github_app_id"],
+    "github_app_installation_id": settings["github_app_installation_id"],
+    "has_private_key": bool(str(secrets.get("GITHUB_APP_PRIVATE_KEY_B64") or "").strip()),
+    "runner_name": settings["runner_name"],
+    "runner_labels": settings["runner_labels"],
+    "runner_group_id": settings["runner_group_id"],
+    "expose_podman_socket": settings["expose_podman_socket"],
+    "job_memory_limit": settings["job_memory_limit"],
+    "job_cpu_limit": settings["job_cpu_limit"],
+    "shm_size_mb": settings["shm_size_mb"],
+    "cache_max_gb": settings["cache_max_gb"],
+    "tool_cache_mb": tool_cache_mb,
+    "build_cache_mb": build_cache_mb,
+    "cache_size_mb": tool_cache_mb + build_cache_mb,
+    "configured": conf.is_configured(env, secrets),
+    "service_active": service_active,
+    "service_state": service_state,
+    "last_error": last_error_text(),
+    "last_token_at": str(jit.get("last_token_at") or ""),
+    "last_runner_name": str(jit.get("last_runner_name") or ""),
+}
+
 json.dump(config, fp=sys.stdout)

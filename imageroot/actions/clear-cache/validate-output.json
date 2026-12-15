@@ -1,0 +1,18 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "Clear runner cache result",
+    "$id": "http://nethserver.org/json-schema/task/output/github-runner/clear-cache",
+    "type": "object",
+    "required": ["cleared_volumes", "pruned_images", "errors"],
+    "properties": {
+        "cleared_volumes": {
+            "type": "array",
+            "items": { "type": "string" }
+        },
+        "pruned_images": { "type": "boolean" },
+        "errors": {
+            "type": "array",
+            "items": { "type": "string" }
+        }
+    }
+}

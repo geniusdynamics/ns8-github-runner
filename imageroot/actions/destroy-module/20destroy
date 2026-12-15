@@ -1,1 +1,13 @@
-# Placeholder, see bug NethServer/dev#7058
+#!/bin/bash
+
+#
+# Copyright (C) 2026 Genius Dynamics
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+set -e
+exec 1>&2
+
+systemctl --user disable github-runner.service >/dev/null 2>&1 || true
+systemctl --user stop github-runner.service >/dev/null 2>&1 || true
+rm -f ephemeral.env last-error jit-status.json

@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+
+#
+# Copyright (C) 2026 Genius Dynamics
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+# Validate and store the runner settings.
+#
+# Non-secret settings go to the module environment (state/environment,
+# mirrored into Redis by the agent). Secrets go only to state/passwords.env
+# (0600), never to the environment/Redis. A blank secret input keeps the
+# saved value so changing labels or limits never requires re-entering it.
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import agent
+import github_runner_conf as conf
+
+
+def invalid(field, value, code):
+    return {"field": field, "parameter": field, "value": value, "error": code}
+
+
+def check_pem_with_openssl(pem):
+    openssl = shutil.which("openssl") or "/usr/bin/openssl"
+    if not os.path.exists(openssl):
+        return True
+    fd, key_path = tempfile.mkstemp(prefix="ns8-github-key-check-", suffix=".pem")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(pem)
+        proc = subprocess.run(
+            [openssl, "pkey", "-in", key_path, "-noout"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return True
+    finally:
+        try:
+            os.unlink(key_path)
+        except OSError:
+            pass
+
+
+data = json.load(sys.stdin)
+current_env = conf.load_environment()
+current_secrets = conf.load_secrets()
+result = conf.build_config(data, current_env, current_secrets)
+errors = result["errors"]
+
+if not errors and result["env"].get("AUTH_MODE") == "app":
+    pem = conf.decode_private_key(result["secrets"])
+    # Only validate when a key is present (a saved key was validated before).
+    if pem and "github_app_private_key" in data and str(data.get("github_app_private_key") or "").strip():
+        if not check_pem_with_openssl(pem):
+            errors.append(invalid("github_app_private_key", "", "invalid_private_key"))
+
+if errors:
+    agent.set_status("validation-failed")
+    json.dump(errors, fp=sys.stdout)
+    sys.exit(2)
+
+conf.write_private_envfile(conf.state_dir() / "passwords.env", result["secrets"])
+agent.mset_env(result["env"])
+
+# Recreate the empty 0600 ephemeral.env and clear transient status files so
+# the restarted service mints a fresh JIT configuration for the new settings.
+conf.prepare_state(truncate_ephemeral=True)
+
+info = result["info"]
+print(
+    "GitHub runner configured: url=%s scope=%s auth_mode=%s expose_podman_socket=%s"
+    % (
+        info["url"] if info else "-",
+        info["scope"] if info else "-",
+        result["env"]["AUTH_MODE"],
+        result["env"]["EXPOSE_PODMAN_SOCKET"],
+    ),
+    file=sys.stderr,
+)

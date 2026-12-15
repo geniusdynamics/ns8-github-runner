@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+
+#
+# Copyright (C) 2026 Genius Dynamics
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+# state/ephemeral.env is excluded from backups (transient single-use JIT
+# token). Recreate it empty with mode 0600 after restore, before the unit
+# starts, so podman --env-file never fails; ExecStartPre fills it.
+
+import json
+import sys
+
+import github_runner_conf as conf
+
+_ = json.load(sys.stdin)
+conf.prepare_state()
