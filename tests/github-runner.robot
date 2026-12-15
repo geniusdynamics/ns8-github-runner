@@ -127,6 +127,7 @@ Check runner app image runs rootless with keep-id mapping
     Should Be Equal As Integers    ${rc}  0    ${output}
     Should Contain    ${output}    1000
     Should Contain    ${output}    Docker version
+    Set Suite Variable    ${runner_image}    ${image}
 
 Check configuration validation
     ${missing_pat} =    Evaluate    shlex.quote(json.dumps({"github_url": "https://github.com/owner/repo", "auth_mode": "pat"}))    modules=json,shlex
@@ -260,7 +261,7 @@ Check cache usage and clear-cache action
     ${rc} =    Execute Command    runagent -m ${module_id} sh -c 'podman volume exists runner-buildcache || podman volume create runner-buildcache'
     ...    return_rc=True  return_stdout=False
     Should Be Equal As Integers    ${rc}  0
-    ${rc} =    Execute Command    runagent -m ${module_id} sh -c 'dd if=/dev/zero of="$(podman volume inspect -f "{{.Mountpoint}}" runner-cache)/blob" bs=1M count=2 status=none'
+    ${rc} =    Execute Command    runagent -m ${module_id} sh -c 'podman run --rm --userns=keep-id:uid=1000,gid=1000 --user=1000 --volume=runner-cache:/data:Z --entrypoint /bin/sh ${runner_image} -c "dd if=/dev/zero of=/data/blob bs=1M count=2" >/dev/null 2>&1'
     ...    return_rc=True  return_stdout=False
     Should Be Equal As Integers    ${rc}  0
 
@@ -298,7 +299,7 @@ Check clone and restore hooks recreate 0600 ephemeral.env
 
     ${rc} =    Execute Command    runagent -m ${module_id} rm -f ephemeral.env
     ...    return_rc=True  return_stdout=False
-    ${rc} =    Execute Command    runagent -m ${module_id} sh -c 'echo "{\"repository\":\"r\",\"path\":\"p\",\"snapshot\":\"\",\"environment\":{}}" | python3 "$AGENT_INSTALL_DIR/actions/restore-module/50prepare_state"'
+    ${rc} =    Execute Command    runagent -m ${module_id} sh -c 'echo "{}" | python3 "$AGENT_INSTALL_DIR/actions/restore-module/50prepare_state"'
     ...    return_rc=True  return_stdout=False
     Should Be Equal As Integers    ${rc}  0
     ${mode}  ${rc} =    Module state    stat -c %a ephemeral.env
