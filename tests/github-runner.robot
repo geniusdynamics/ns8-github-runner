@@ -90,7 +90,7 @@ Check if github-runner is installed correctly and starts unconfigured
     ${output}  ${rc} =    Execute Command    add-module ${IMAGE_URL} 1
     ...    return_rc=True
     Should Be Equal As Integers    ${rc}  0    ${output}
-    ${data} =    Evaluate    json.loads($output)    modules=json
+    ${data} =    Evaluate    ${output}
     Set Suite Variable    ${module_id}    ${data}[module_id]
 
     ${config} =    Get config
@@ -201,7 +201,7 @@ Check reconfiguration preserves the saved PAT
     Should Be Equal As Integers    ${rc}  0    ${output}
 
 Check GitHub App configuration and App JIT flow against mock API
-    ${key} =    Get File    ${APP_KEY_FILE}
+    ${key} =    OperatingSystem.Get File    ${APP_KEY_FILE}
     ${payload} =    Evaluate    shlex.quote(json.dumps({"github_url": "${MOCK_URL}/my-org", "auth_mode": "app", "github_app_id": "123456", "github_app_installation_id": "789012", "github_app_private_key": $key, "runner_labels": "self-hosted,linux,ns8", "expose_podman_socket": False, "job_cpu_limit": "2", "job_memory_limit": "4g", "shm_size_mb": 512, "cache_max_gb": 15}))    modules=json,shlex
     Configure    ${payload}
 
