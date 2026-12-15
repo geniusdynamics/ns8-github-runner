@@ -6,23 +6,29 @@
 #
 
 # Purge the persistent runner-cache and runner-buildcache volumes and prune
-# unused images of this module user's rootless Podman storage. podman unshare
-# maps the user namespace so files owned by sub-UIDs (created inside CI jobs)
-# can be removed without root.
+# dangling images of this module user's rootless Podman storage.
+#
+# Volume contents are removed from inside the runner app image with the same
+# keep-id mapping used by github-runner.service. This handles files created by
+# CI jobs (and works where podman unshare find cannot remove mapped files).
+# The podman unshare path is kept as a fallback when the app image is missing.
 
 import json
+import os
 import subprocess
 import sys
 
 VOLUMES = ["runner-cache", "runner-buildcache"]
 
 _ = json.load(sys.stdin)
+image = str(os.environ.get("GITHUB_RUNNER_APP_IMAGE") or "").strip()
 cleared = []
 errors = []
 
-for vol in VOLUMES:
+
+def inspect_mountpoint(vol):
     try:
-        inspect = subprocess.run(
+        proc = subprocess.run(
             ["podman", "volume", "inspect", "--format", "{{.Mountpoint}}", vol],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -30,16 +36,42 @@ for vol in VOLUMES:
             timeout=15,
         )
     except Exception as exc:  # noqa: BLE001
-        errors.append("inspect %s: %s" % (vol, exc))
-        continue
-    if inspect.returncode != 0:
-        # Volume has not been created yet (runner never started)
-        continue
-    mountpoint = inspect.stdout.strip()
-    if not mountpoint:
-        continue
+        return None, "inspect %s: %s" % (vol, exc)
+    if proc.returncode != 0:
+        return None, None
+    return proc.stdout.strip(), None
+
+
+def clear_with_container(vol):
+    if not image:
+        return False, "no GITHUB_RUNNER_APP_IMAGE"
+    cmd = [
+        "podman", "run", "--rm", "--network=none",
+        "--userns=keep-id:uid=1000,gid=1000",
+        "--user=1000",
+        "--volume=%s:/data:Z" % vol,
+        "--entrypoint", "/bin/sh",
+        image,
+        "-c", "find /data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +",
+    ]
     try:
-        wipe = subprocess.run(
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=120,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+    if proc.returncode == 0:
+        return True, ""
+    return False, (proc.stderr or "").strip()[:300]
+
+
+def clear_with_unshare(mountpoint):
+    try:
+        proc = subprocess.run(
             [
                 "podman", "unshare", "find", mountpoint,
                 "-mindepth", "1", "-maxdepth", "1",
@@ -51,18 +83,33 @@ for vol in VOLUMES:
             timeout=120,
         )
     except Exception as exc:  # noqa: BLE001
-        errors.append("clear %s: %s" % (vol, exc))
+        return False, str(exc)
+    if proc.returncode == 0:
+        return True, ""
+    return False, (proc.stderr or "").strip()[:300]
+
+
+for vol in VOLUMES:
+    mountpoint, inspect_error = inspect_mountpoint(vol)
+    if inspect_error:
+        errors.append(inspect_error)
         continue
-    if wipe.returncode != 0:
-        errors.append("clear %s: %s" % (vol, (wipe.stderr or "").strip()[:300]))
-    else:
+    if not mountpoint:
+        # Volume has not been created yet (runner never started)
+        continue
+    ok, detail = clear_with_container(vol)
+    if not ok:
+        ok, detail = clear_with_unshare(mountpoint)
+    if ok:
         cleared.append(vol)
+    else:
+        errors.append("clear %s: %s" % (vol, detail))
 
 pruned_images = False
 try:
+    # Dangling images only: keep the pinned runner image and tagged base
+    # images cached for the next ephemeral start.
     prune = subprocess.run(
-        # Dangling images only: keep the pinned runner image and tagged base
-        # images cached for the next ephemeral start.
         ["podman", "image", "prune", "--force"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
