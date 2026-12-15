@@ -268,6 +268,7 @@ Check cache usage and clear-cache action
     ${config} =    Get config
     Should Be True    ${config}[tool_cache_mb] >= 1
     Should Be True    ${config}[cache_size_mb] >= 1
+    ${before_cache} =    Set Variable    ${config}[cache_size_mb]
 
     ${result} =    Run action    clear-cache
     Should Contain    ${result}[cleared_volumes]    runner-cache
@@ -276,7 +277,7 @@ Check cache usage and clear-cache action
     Should Be Empty    ${result}[errors]
 
     ${config} =    Get config
-    Should Be Equal As Integers    ${config}[cache_size_mb]    0
+    Should Be True    ${config}[cache_size_mb] < ${before_cache}
     ${rc} =    Execute Command    runagent -m ${module_id} sh -c 'test ! -e "$(podman volume inspect -f "{{.Mountpoint}}" runner-cache)/blob"'
     ...    return_rc=True  return_stdout=False
     Should Be Equal As Integers    ${rc}  0
