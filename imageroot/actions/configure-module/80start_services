@@ -1,17 +1,27 @@
 #!/bin/bash
 
 #
-# Copyright (C) 2023 Nethesis S.r.l.
+# Copyright (C) 2026 Genius Dynamics
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-set -e
 
-# Redirect any output to the journal (stderr)
+set -e
 exec 1>&2
 
-# If the control reaches this step, the service can be enabled and started
+umask 077
 
-touch smarthost.env
+# Make sure state/ephemeral.env exists with mode 0600 before systemd starts
+# the unit (podman receives it with --env-file). ExecStartPre refreshes it
+# with a fresh single-use JIT configuration on every start.
+mkdir -p .
+touch ephemeral.env passwords.env
+chmod 600 ephemeral.env passwords.env
 
-systemctl --user enable kickstart.service
-systemctl --user restart kickstart.service
+systemctl --user daemon-reload
+systemctl --user enable --now podman.socket
+systemctl --user enable github-runner.service
+systemctl --user reset-failed github-runner.service >/dev/null 2>&1 || true
+# --no-block: a temporary GitHub API/network problem must not abort the
+# configuration action; the unit records the error in state/last-error and
+# retries automatically.
+systemctl --user --no-block restart github-runner.service

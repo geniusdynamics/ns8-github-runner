@@ -1,15 +1,24 @@
 #!/bin/bash
 
 #
-# Copyright (C) 2023 Nethesis S.r.l.
+# Copyright (C) 2026 Genius Dynamics
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 
-# If the control reaches this step, the service can be enabled and started
-
 set -e
-
-# Redirect any output to the journal (stderr)
 exec 1>&2
+umask 077
 
-systemctl --user try-restart kickstart.service
+mkdir -p .
+touch ephemeral.env passwords.env
+chmod 600 ephemeral.env passwords.env
+
+systemctl --user daemon-reload
+
+# Restart only instances that already hold credentials (i.e. were configured)
+if grep -qE '^(GITHUB_PAT|GITHUB_APP_PRIVATE_KEY_B64)=.+' passwords.env; then
+    systemctl --user enable --now podman.socket
+    systemctl --user enable github-runner.service
+    systemctl --user reset-failed github-runner.service >/dev/null 2>&1 || true
+    systemctl --user --no-block restart github-runner.service
+fi

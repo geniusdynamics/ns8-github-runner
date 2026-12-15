@@ -1,0 +1,603 @@
+#
+# Copyright (C) 2026 Genius Dynamics
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+"""Shared configuration model of the NS8 GitHub Actions runner module.
+
+Non-secret settings live in the NS8 module environment (state/environment,
+mirrored into Redis by the agent).  Secrets (GitHub PAT and the Base64
+encoded GitHub App private key) live only in state/passwords.env with mode
+0600.  The single-use JIT configuration lives in state/ephemeral.env (mode
+0600), which is never included in backups.
+
+Only the Python standard library is used and the code stays compatible with
+Python 3.9 (Rocky Linux 9 host Python).
+"""
+
+import base64
+import os
+import re
+import tempfile
+from pathlib import Path
+from urllib.parse import urlsplit
+
+DEFAULT_LABELS = "self-hosted,linux,x64,ns8"
+DEFAULT_RUNNER_GROUP_ID = 1
+DEFAULT_JOB_MEMORY_LIMIT = "4g"
+DEFAULT_JOB_CPU_LIMIT = "2"
+DEFAULT_SHM_SIZE_MB = 512
+DEFAULT_CACHE_MAX_GB = 15
+
+ENV_KEYS = [
+    "GITHUB_URL",
+    "AUTH_MODE",
+    "RUNNER_NAME",
+    "RUNNER_LABELS",
+    "RUNNER_GROUP_ID",
+    "EXPOSE_PODMAN_SOCKET",
+    "JOB_MEMORY_LIMIT",
+    "JOB_CPU_LIMIT",
+    "SHM_SIZE_MB",
+    "CACHE_MAX_GB",
+    "GITHUB_APP_ID",
+    "GITHUB_APP_INSTALLATION_ID",
+]
+
+TRANSIENT_STATE_FILES = [
+    "last-error",
+    "jit-status.json",
+]
+
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_MEMORY_RE = re.compile(r"^[1-9][0-9]*[bkmgtBKMGT]?$")
+_CPU_RE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
+_PEM_RE = re.compile(
+    r"-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----\r?\n"
+    r".+"
+    r"-----END (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----",
+    re.DOTALL,
+)
+
+
+def state_dir(base=None):
+    if base is not None:
+        return Path(base)
+    return Path(os.environ.get("AGENT_STATE_DIR") or os.getcwd())
+
+
+def read_envfile(path):
+    """Parse a KEY=VALUE env file (same semantics as agent.read_envfile)."""
+    env = {}
+    path = Path(path)
+    if not path.exists():
+        return env
+    with path.open("r", encoding="utf-8", errors="replace") as fp:
+        for line in fp:
+            record = line.rstrip("\r\n")
+            if not record or record.lstrip().startswith("#"):
+                continue
+            if "=" not in record:
+                continue
+            key, value = record.split("=", 1)
+            env[key.strip()] = value
+    return env
+
+
+def write_private_text(path, payload):
+    """Atomically write text to a file with mode 0600."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(payload)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.chmod(path, 0o600)
+
+
+def write_private_envfile(path, envmap):
+    """Atomically write an env file with mode 0600."""
+    entries = [str(k) + "=" + str(v) for k, v in sorted(envmap.items())]
+    payload = "\n".join(entries) + ("\n" if entries else "")
+    write_private_text(path, payload)
+
+
+def ensure_private_file(path, truncate=False):
+    """Ensure a mode-0600 file exists, creating parent directories if needed."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT
+    if truncate:
+        flags |= os.O_TRUNC
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    os.chmod(path, 0o600)
+
+
+def load_environment(base=None):
+    return read_envfile(state_dir(base) / "environment")
+
+
+def load_secrets(base=None):
+    return read_envfile(state_dir(base) / "passwords.env")
+
+
+def ensure_ephemeral(base=None, truncate=True):
+    """Ensure state/ephemeral.env exists with mode 0600 before Podman runs."""
+    base = state_dir(base)
+    base.mkdir(parents=True, exist_ok=True)
+    ensure_private_file(base / "ephemeral.env", truncate=truncate)
+
+
+def clear_transient(base=None):
+    base = state_dir(base)
+    for name in TRANSIENT_STATE_FILES:
+        p = base / name
+        if p.exists():
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def prepare_state(base=None, truncate_ephemeral=True):
+    """Prepare state files after create, clone or restore.
+
+    The podman unit always receives --env-file=%S/state/ephemeral.env. That
+    file is normally written by ExecStartPre=fetch-jit-token.py, but creating
+    it empty with mode 0600 here removes races during clone-module and
+    restore-module when the unit starts before ExecStartPre has run. The
+    previous single-use JIT token (if any) is discarded.
+    """
+    base = state_dir(base)
+    base.mkdir(parents=True, exist_ok=True)
+    ensure_private_file(base / "passwords.env", truncate=False)
+    ensure_ephemeral(base, truncate=truncate_ephemeral)
+    clear_transient(base)
+
+
+def parse_bool(value, default=False):
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return value != 0
+    raw = str(value).strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def normalize_github_url(raw):
+    """Validate and normalize a repository or organization URL.
+
+    Returns (info, error_code). info has url, scope, scheme, host, netloc and
+    segments. Plain HTTP is accepted only for loopback hosts (local mock
+    servers); everything else must use HTTPS.
+    """
+    if raw is None:
+        return None, "github_url_required"
+    text = str(raw).strip()
+    if not text:
+        return None, "github_url_required"
+    if any(ch.isspace() for ch in text):
+        return None, "invalid_github_url"
+    if "://" not in text:
+        text = "https://" + text
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return None, "invalid_github_url"
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("https", "http"):
+        return None, "invalid_github_url"
+    if parsed.username or parsed.password:
+        return None, "invalid_github_url"
+    if parsed.query or parsed.fragment:
+        return None, "invalid_github_url"
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        return None, "invalid_github_url"
+    try:
+        port = parsed.port
+    except ValueError:
+        return None, "invalid_github_url"
+    if scheme == "http" and hostname not in LOOPBACK_HOSTS:
+        return None, "invalid_github_url"
+
+    raw_parts = [p for p in parsed.path.split("/") if p]
+    if not raw_parts or len(raw_parts) > 2:
+        return None, "invalid_github_url"
+    if any(p in (".", "..") for p in raw_parts):
+        return None, "invalid_github_url"
+    parts = list(raw_parts)
+    if len(parts) == 2 and parts[1].lower().endswith(".git"):
+        parts[1] = parts[1][:-4]
+    if not parts or any(not _SEGMENT_RE.match(p) for p in parts):
+        return None, "invalid_github_url"
+
+    hostport = "[%s]" % hostname if ":" in hostname else hostname
+    if port:
+        hostport = "%s:%s" % (hostport, port)
+    url = "%s://%s/%s" % (scheme, hostport, "/".join(parts))
+    scope = "organization" if len(parts) == 1 else "repository"
+    return {
+        "url": url,
+        "scope": scope,
+        "scheme": scheme,
+        "host": hostname,
+        "netloc": hostport,
+        "segments": parts,
+    }, None
+
+
+def url_scope(raw):
+    info, _err = normalize_github_url(raw)
+    return info["scope"] if info else ""
+
+
+def api_base_for(info):
+    if info["host"] in ("github.com", "www.github.com"):
+        return "https://api.github.com"
+    return "%s://%s/api/v3" % (info["scheme"], info["netloc"])
+
+
+def jit_endpoint_for(info):
+    if info["scope"] == "organization":
+        return "/orgs/%s/actions/runners/generate-jitconfig" % info["segments"][0]
+    return "/repos/%s/%s/actions/runners/generate-jitconfig" % (
+        info["segments"][0],
+        info["segments"][1],
+    )
+
+
+def normalize_labels(raw):
+    """Return a clean list of runner labels, adding self-hosted if missing."""
+    if raw is None:
+        raw = DEFAULT_LABELS
+    if isinstance(raw, (list, tuple)):
+        candidates = [str(x) for x in raw]
+    else:
+        candidates = str(raw).split(",")
+    labels = []
+    seen = set()
+    for item in candidates:
+        label = item.strip()
+        if not label:
+            continue
+        if len(label) > 64 or any(ord(ch) < 32 or ord(ch) == 127 for ch in label):
+            raise ValueError("invalid_runner_labels")
+        key = label.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        labels.append(label)
+    if not labels:
+        labels = DEFAULT_LABELS.split(",")
+        seen = {l.lower() for l in labels}
+    if "self-hosted" not in seen:
+        labels.insert(0, "self-hosted")
+    if len(labels) > 100:
+        raise ValueError("invalid_runner_labels")
+    return labels
+
+
+def labels_env(labels):
+    return ",".join(labels)
+
+
+def validate_runner_name(raw):
+    text = str(raw or "").strip()
+    if len(text) > 100:
+        return None, "invalid_runner_name"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return None, "invalid_runner_name"
+    return text, None
+
+
+def runner_name_base(env, module_id, hostname):
+    configured = str(env.get("RUNNER_NAME") or "").strip()
+    if configured:
+        base = configured
+    else:
+        base = "%s-%s" % (module_id or "github-runner", hostname or "node")
+    base = re.sub(r"[^A-Za-z0-9._-]+", "-", base)
+    base = base.strip("-._.")
+    if not base:
+        base = "github-runner"
+    return base[:48]
+
+
+def clean_token(value):
+    if value is None:
+        return ""
+    return re.sub(r"\s+", "", str(value))
+
+
+def normalize_pem(raw):
+    text = str(raw or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return ""
+    return text + "\n"
+
+
+def pem_is_valid_syntax(pem):
+    if not pem:
+        return False
+    return bool(_PEM_RE.search(pem))
+
+
+def decode_private_key(secrets):
+    raw_b64 = str(secrets.get("GITHUB_APP_PRIVATE_KEY_B64") or "").strip()
+    if not raw_b64:
+        return ""
+    try:
+        return base64.b64decode(raw_b64.encode("ascii"), validate=True).decode("utf-8")
+    except Exception:
+        return ""
+
+
+def is_configured(env, secrets):
+    info, err = normalize_github_url(env.get("GITHUB_URL", ""))
+    if err or info is None:
+        return False
+    mode = str(env.get("AUTH_MODE") or "pat").strip().lower()
+    if mode == "pat":
+        return bool(clean_token(secrets.get("GITHUB_PAT", "")))
+    if mode == "app":
+        return bool(
+            str(env.get("GITHUB_APP_ID") or "").strip()
+            and str(env.get("GITHUB_APP_INSTALLATION_ID") or "").strip()
+            and decode_private_key(secrets)
+        )
+    return False
+
+
+def build_config(request, current_env, current_secrets):
+    """Merge request settings over the current state and validate them.
+
+    Returns a dict with errors, env, secrets and info (normalized URL info).
+    Absent request fields keep their saved value; empty secret fields keep
+    the saved secret. Validation errors never contain secret values.
+    """
+    current_env = current_env or {}
+    current_secrets = current_secrets or {}
+    request = request if isinstance(request, dict) else {}
+    errors = []
+    seen_errors = set()
+
+    def add_error(field, value, code):
+        key = (field, code)
+        if key in seen_errors:
+            return
+        seen_errors.add(key)
+        errors.append({
+            "field": field,
+            "parameter": field,
+            "value": value,
+            "error": code,
+        })
+
+    raw_url = request.get("github_url") if "github_url" in request else current_env.get("GITHUB_URL", "")
+    info, url_err = normalize_github_url(raw_url)
+    if url_err:
+        add_error("github_url", "" if url_err == "github_url_required" else str(raw_url)[:255], url_err)
+
+    raw_mode = request.get("auth_mode") if "auth_mode" in request else current_env.get("AUTH_MODE", "pat")
+    auth_mode = str(raw_mode or "").strip().lower()
+    if auth_mode not in ("pat", "app"):
+        add_error("auth_mode", auth_mode[:32], "invalid_auth_mode")
+
+    existing_pat = clean_token(current_secrets.get("GITHUB_PAT", ""))
+    existing_key_b64 = str(current_secrets.get("GITHUB_APP_PRIVATE_KEY_B64") or "").strip()
+    secrets_out = {}
+
+    if auth_mode == "pat":
+        if "github_pat" in request and request.get("github_pat") is not None:
+            pat = clean_token(request.get("github_pat"))
+        else:
+            pat = ""
+        if not pat:
+            pat = existing_pat
+        if not pat:
+            add_error("github_pat", "", "github_pat_required")
+        else:
+            secrets_out["GITHUB_PAT"] = pat
+    elif auth_mode == "app":
+        raw_app_id = request.get("github_app_id") if "github_app_id" in request else current_env.get("GITHUB_APP_ID", "")
+        app_id = str(raw_app_id or "").strip()
+        if not app_id:
+            add_error("github_app_id", "", "github_app_id_required")
+        elif not app_id.isdigit() or len(app_id) > 20:
+            add_error("github_app_id", app_id[:32], "invalid_github_app_id")
+
+        raw_inst = (
+            request.get("github_app_installation_id")
+            if "github_app_installation_id" in request
+            else current_env.get("GITHUB_APP_INSTALLATION_ID", "")
+        )
+        inst_id = str(raw_inst or "").strip()
+        if not inst_id:
+            add_error("github_app_installation_id", "", "github_app_installation_id_required")
+        elif not inst_id.isdigit() or len(inst_id) > 20:
+            add_error("github_app_installation_id", inst_id[:32], "invalid_github_app_installation_id")
+
+        raw_key = request.get("github_app_private_key", "")
+        pem = normalize_pem(raw_key)
+        if pem:
+            if not pem_is_valid_syntax(pem):
+                add_error("github_app_private_key", "", "invalid_private_key")
+                key_b64 = ""
+            else:
+                key_b64 = base64.b64encode(pem.encode("utf-8")).decode("ascii")
+        else:
+            key_b64 = existing_key_b64
+            if not key_b64:
+                add_error("github_app_private_key", "", "github_app_private_key_required")
+        if key_b64:
+            secrets_out["GITHUB_APP_PRIVATE_KEY_B64"] = key_b64
+    else:
+        app_id = ""
+        inst_id = ""
+
+    raw_name = request.get("runner_name") if "runner_name" in request else current_env.get("RUNNER_NAME", "")
+    runner_name, name_err = validate_runner_name(raw_name)
+    if name_err:
+        add_error("runner_name", str(raw_name or "")[:100], name_err)
+
+    raw_labels = request.get("runner_labels") if "runner_labels" in request else current_env.get("RUNNER_LABELS", DEFAULT_LABELS)
+    try:
+        labels = normalize_labels(raw_labels)
+        labels_text = labels_env(labels)
+    except ValueError:
+        labels = None
+        labels_text = DEFAULT_LABELS
+        add_error("runner_labels", str(raw_labels or "")[:100], "invalid_runner_labels")
+
+    raw_group = (
+        request.get("runner_group_id")
+        if "runner_group_id" in request
+        else current_env.get("RUNNER_GROUP_ID", str(DEFAULT_RUNNER_GROUP_ID))
+    )
+    try:
+        group_id = int(raw_group)
+    except (TypeError, ValueError):
+        group_id = 0
+    if group_id < 1 or group_id > 100000:
+        add_error("runner_group_id", str(raw_group or "")[:32], "invalid_runner_group_id")
+        group_id = DEFAULT_RUNNER_GROUP_ID
+
+    if "expose_podman_socket" in request:
+        expose_socket = parse_bool(request.get("expose_podman_socket"), False)
+    else:
+        expose_socket = parse_bool(current_env.get("EXPOSE_PODMAN_SOCKET"), False)
+
+    raw_mem = (
+        request.get("job_memory_limit")
+        if "job_memory_limit" in request
+        else current_env.get("JOB_MEMORY_LIMIT", DEFAULT_JOB_MEMORY_LIMIT)
+    )
+    mem_limit = str(raw_mem or "").strip()
+    if mem_limit and not _MEMORY_RE.match(mem_limit):
+        add_error("job_memory_limit", mem_limit[:32], "invalid_memory_limit")
+
+    raw_cpu = (
+        request.get("job_cpu_limit")
+        if "job_cpu_limit" in request
+        else current_env.get("JOB_CPU_LIMIT", DEFAULT_JOB_CPU_LIMIT)
+    )
+    cpu_limit = str(raw_cpu or "").strip()
+    if cpu_limit:
+        try:
+            cpu_ok = bool(_CPU_RE.match(cpu_limit)) and float(cpu_limit) > 0
+        except ValueError:
+            cpu_ok = False
+        if not cpu_ok:
+            add_error("job_cpu_limit", cpu_limit[:32], "invalid_cpu_limit")
+
+    raw_shm = (
+        request.get("shm_size_mb")
+        if "shm_size_mb" in request
+        else current_env.get("SHM_SIZE_MB", str(DEFAULT_SHM_SIZE_MB))
+    )
+    try:
+        shm_mb = int(raw_shm)
+    except (TypeError, ValueError):
+        shm_mb = 0
+    if shm_mb < 64 or shm_mb > 16384:
+        add_error("shm_size_mb", str(raw_shm or "")[:16], "invalid_shm_size")
+        shm_mb = DEFAULT_SHM_SIZE_MB
+
+    raw_cache = (
+        request.get("cache_max_gb")
+        if "cache_max_gb" in request
+        else current_env.get("CACHE_MAX_GB", str(DEFAULT_CACHE_MAX_GB))
+    )
+    try:
+        cache_max_gb = int(raw_cache)
+    except (TypeError, ValueError):
+        cache_max_gb = -1
+    if cache_max_gb < 0 or cache_max_gb > 1000:
+        add_error("cache_max_gb", str(raw_cache or "")[:16], "invalid_cache_max_gb")
+        cache_max_gb = DEFAULT_CACHE_MAX_GB
+
+    def pick_text(req_key, env_key):
+        value = request.get(req_key) if req_key in request else current_env.get(env_key, "")
+        return str(value or "").strip()[:20]
+
+    app_id_env = pick_text("github_app_id", "GITHUB_APP_ID")
+    inst_env = pick_text("github_app_installation_id", "GITHUB_APP_INSTALLATION_ID")
+
+    env_out = {
+        "GITHUB_URL": info["url"] if info else "",
+        "AUTH_MODE": auth_mode,
+        "RUNNER_NAME": runner_name or "",
+        "RUNNER_LABELS": labels_text,
+        "RUNNER_GROUP_ID": str(group_id),
+        "EXPOSE_PODMAN_SOCKET": "true" if expose_socket else "false",
+        "JOB_MEMORY_LIMIT": mem_limit,
+        "JOB_CPU_LIMIT": cpu_limit,
+        "SHM_SIZE_MB": str(shm_mb),
+        "CACHE_MAX_GB": str(cache_max_gb),
+        "GITHUB_APP_ID": app_id_env,
+        "GITHUB_APP_INSTALLATION_ID": inst_env,
+    }
+
+    if errors:
+        return {"errors": errors, "env": env_out, "secrets": secrets_out, "info": info}
+    return {"errors": [], "env": env_out, "secrets": secrets_out, "info": info}
+
+
+def display_settings(env):
+    """Return the non-secret settings in the shape used by the UI."""
+    env = env or {}
+    raw_url = str(env.get("GITHUB_URL") or "").strip()
+    info, _err = normalize_github_url(raw_url)
+    labels = str(env.get("RUNNER_LABELS") or DEFAULT_LABELS).strip() or DEFAULT_LABELS
+
+    def as_int(key, default, minimum=None, maximum=None):
+        try:
+            value = int(env.get(key, default))
+        except (TypeError, ValueError):
+            value = default
+        if minimum is not None and value < minimum:
+            return default
+        if maximum is not None and value > maximum:
+            return default
+        return value
+
+    auth_mode = str(env.get("AUTH_MODE") or "pat").strip().lower()
+    if auth_mode not in ("pat", "app"):
+        auth_mode = "pat"
+    return {
+        "github_url": info["url"] if info else raw_url,
+        "scope": info["scope"] if info else "",
+        "auth_mode": auth_mode,
+        "github_app_id": str(env.get("GITHUB_APP_ID") or ""),
+        "github_app_installation_id": str(env.get("GITHUB_APP_INSTALLATION_ID") or ""),
+        "runner_name": str(env.get("RUNNER_NAME") or ""),
+        "runner_labels": labels,
+        "runner_group_id": as_int("RUNNER_GROUP_ID", DEFAULT_RUNNER_GROUP_ID, 1, 100000),
+        "expose_podman_socket": parse_bool(env.get("EXPOSE_PODMAN_SOCKET"), False),
+        "job_memory_limit": str(env.get("JOB_MEMORY_LIMIT") if env.get("JOB_MEMORY_LIMIT") is not None else DEFAULT_JOB_MEMORY_LIMIT),
+        "job_cpu_limit": str(env.get("JOB_CPU_LIMIT") if env.get("JOB_CPU_LIMIT") is not None else DEFAULT_JOB_CPU_LIMIT),
+        "shm_size_mb": as_int("SHM_SIZE_MB", DEFAULT_SHM_SIZE_MB, 64, 16384),
+        "cache_max_gb": as_int("CACHE_MAX_GB", DEFAULT_CACHE_MAX_GB, 0, 1000),
+    }

@@ -1,0 +1,44 @@
+#
+# Copyright (C) 2026 Genius Dynamics
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Ephemeral, rootless GitHub Actions runner.
+#
+# Every start mints a fresh single-use JIT configuration (ExecStartPre) and
+# runs the runner container with --jitconfig. The container exits after one
+# job; --rm destroys its filesystem and systemd Restart=always starts a new
+# cycle with a new token. The container filesystem never holds long-lived
+# credentials.
+#
+
+[Unit]
+Description=Ephemeral rootless GitHub Actions runner
+Wants=network-online.target podman.socket
+After=network-online.target podman.socket
+# Ephemeral cycling restarts the unit after every job on purpose; do not
+# let the start rate limiter stop the runner after repeated retries.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=all
+Environment=PODMAN_SYSTEMD_UNIT=%n
+EnvironmentFile=-%S/state/environment
+WorkingDirectory=%S/state
+Restart=always
+RestartSec=10
+TimeoutStartSec=180
+TimeoutStopSec=75
+# Ensure state/ephemeral.env exists with mode 0600 before podman --env-file.
+# create-module/configure-module/clone-module/restore-module create it too,
+# closing the race when a clone or restore starts the unit early.
+ExecStartPre=/bin/sh -c 'umask 077; mkdir -p %S/state; touch %S/state/ephemeral.env; chmod 600 %S/state/ephemeral.env'
+ExecStartPre=/usr/bin/python3 %S/bin/fetch-jit-token.py %S/state
+ExecStartPre=/bin/rm -f %t/%n.ctr-id
+ExecStart=/usr/bin/python3 %S/bin/run-runner.py %t %S/state %t/%n.ctr-id
+ExecStop=/usr/bin/podman stop --ignore --cidfile=%t/%n.ctr-id -t 60
+ExecStopPost=/usr/bin/podman rm -f --ignore --cidfile=%t/%n.ctr-id
+SyslogIdentifier=%N
+
+[Install]
+WantedBy=default.target
