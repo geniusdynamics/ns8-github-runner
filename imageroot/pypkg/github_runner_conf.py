@@ -15,13 +15,19 @@ Python 3.9 (Rocky Linux 9 host Python).
 """
 
 import base64
+import json
 import os
+import platform
 import re
+import subprocess
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-DEFAULT_LABELS = "self-hosted,linux,x64,ns8"
+# The architecture label GitHub gives to its own runners
+_ARCH_LABEL = "arm64" if platform.machine() in ("aarch64", "arm64") else "x64"
+DEFAULT_LABELS = "self-hosted,linux,%s,ns8" % _ARCH_LABEL
 DEFAULT_RUNNER_GROUP_ID = 1
 DEFAULT_JOB_MEMORY_LIMIT = "4g"
 DEFAULT_JOB_CPU_LIMIT = "2"
@@ -41,11 +47,27 @@ ENV_KEYS = [
     "CACHE_MAX_GB",
     "GITHUB_APP_ID",
     "GITHUB_APP_INSTALLATION_ID",
+    "GITHUB_APP_SLUG",
+    "GITHUB_APP_INSTALL_URL",
+    "GITHUB_APP_SETTINGS_URL",
 ]
 
+# Links of the App created from the UI. They describe one App ID only.
+APP_LINK_KEYS = ("GITHUB_APP_SLUG", "GITHUB_APP_INSTALL_URL", "GITHUB_APP_SETTINGS_URL")
+
+RUNNER_STATUS_FILE = "runner-status.json"
+APP_SETUP_FILE = "github-app-setup.json"
+
+# Cleared at every settings save
 TRANSIENT_STATE_FILES = [
     "last-error",
     "jit-status.json",
+]
+# Also cleared in a new copy of the instance: the copy must neither show the
+# jobs of its source nor remove the runner its source has registered.
+IDENTITY_STATE_FILES = [
+    RUNNER_STATUS_FILE,
+    APP_SETUP_FILE,
 ]
 
 LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
@@ -106,6 +128,24 @@ def write_private_text(path, payload):
     os.chmod(path, 0o600)
 
 
+def utc_now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def write_private_json(path, data):
+    """Atomically write a JSON file with mode 0600."""
+    write_private_text(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+
+def read_json(path):
+    """Read a JSON object; a missing or damaged file is an empty object."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def write_private_envfile(path, envmap):
     """Atomically write an env file with mode 0600."""
     entries = [str(k) + "=" + str(v) for k, v in sorted(envmap.items())]
@@ -143,9 +183,12 @@ def ensure_ephemeral(base=None, truncate=True):
     ensure_private_file(base / "ephemeral.env", truncate=truncate)
 
 
-def clear_transient(base=None):
+def clear_transient(base=None, new_identity=False):
     base = state_dir(base)
-    for name in TRANSIENT_STATE_FILES:
+    names = list(TRANSIENT_STATE_FILES)
+    if new_identity:
+        names += IDENTITY_STATE_FILES
+    for name in names:
         p = base / name
         if p.exists():
             try:
@@ -154,20 +197,18 @@ def clear_transient(base=None):
                 pass
 
 
-def prepare_state(base=None, truncate_ephemeral=True):
-    """Prepare state files after create, clone or restore.
+def prepare_state(base=None, truncate_ephemeral=True, new_identity=False):
+    """Prepare state files after create, configure, clone or restore.
 
-    The podman unit always receives --env-file=%S/state/ephemeral.env. That
-    file is normally written by ExecStartPre=fetch-jit-token.py, but creating
-    it empty with mode 0600 here removes races during clone-module and
-    restore-module when the unit starts before ExecStartPre has run. The
-    previous single-use JIT token (if any) is discarded.
+    ephemeral.env is written by the supervisor before each container start.
+    Creating it empty with mode 0600 here discards the previous single-use JIT
+    configuration, if any.
     """
     base = state_dir(base)
     base.mkdir(parents=True, exist_ok=True)
     ensure_private_file(base / "passwords.env", truncate=False)
     ensure_ephemeral(base, truncate=truncate_ephemeral)
-    clear_transient(base)
+    clear_transient(base, new_identity=new_identity)
 
 
 def parse_bool(value, default=False):
@@ -253,19 +294,30 @@ def url_scope(raw):
     return info["scope"] if info else ""
 
 
+def is_github_com(info):
+    return info["host"] in ("github.com", "www.github.com")
+
+
+def web_base_for(info):
+    if is_github_com(info):
+        return "https://github.com"
+    return "%s://%s" % (info["scheme"], info["netloc"])
+
+
 def api_base_for(info):
-    if info["host"] in ("github.com", "www.github.com"):
+    if is_github_com(info):
         return "https://api.github.com"
     return "%s://%s/api/v3" % (info["scheme"], info["netloc"])
 
 
-def jit_endpoint_for(info):
+def runners_path_for(info):
     if info["scope"] == "organization":
-        return "/orgs/%s/actions/runners/generate-jitconfig" % info["segments"][0]
-    return "/repos/%s/%s/actions/runners/generate-jitconfig" % (
-        info["segments"][0],
-        info["segments"][1],
-    )
+        return "/orgs/%s/actions/runners" % info["segments"][0]
+    return "/repos/%s/%s/actions/runners" % (info["segments"][0], info["segments"][1])
+
+
+def jit_endpoint_for(info):
+    return runners_path_for(info) + "/generate-jitconfig"
 
 
 def normalize_labels(raw):
@@ -364,7 +416,6 @@ def is_configured(env, secrets):
     if mode == "app":
         return bool(
             str(env.get("GITHUB_APP_ID") or "").strip()
-            and str(env.get("GITHUB_APP_INSTALLATION_ID") or "").strip()
             and decode_private_key(secrets)
         )
     return False
@@ -434,9 +485,8 @@ def build_config(request, current_env, current_secrets):
             else current_env.get("GITHUB_APP_INSTALLATION_ID", "")
         )
         inst_id = str(raw_inst or "").strip()
-        if not inst_id:
-            add_error("github_app_installation_id", "", "github_app_installation_id_required")
-        elif not inst_id.isdigit() or len(inst_id) > 20:
+        # Optional: when empty, the installation is looked up on GitHub
+        if inst_id and (not inst_id.isdigit() or len(inst_id) > 20):
             add_error("github_app_installation_id", inst_id[:32], "invalid_github_app_installation_id")
 
         raw_key = request.get("github_app_private_key", "")
@@ -559,6 +609,10 @@ def build_config(request, current_env, current_secrets):
         "GITHUB_APP_ID": app_id_env,
         "GITHUB_APP_INSTALLATION_ID": inst_env,
     }
+    # The saved links belong to the App ID they were saved with
+    same_app = app_id_env and app_id_env == str(current_env.get("GITHUB_APP_ID") or "").strip()
+    for key in APP_LINK_KEYS:
+        env_out[key] = str(current_env.get(key) or "") if same_app else ""
 
     if errors:
         return {"errors": errors, "env": env_out, "secrets": secrets_out, "info": info}
@@ -592,6 +646,9 @@ def display_settings(env):
         "auth_mode": auth_mode,
         "github_app_id": str(env.get("GITHUB_APP_ID") or ""),
         "github_app_installation_id": str(env.get("GITHUB_APP_INSTALLATION_ID") or ""),
+        "github_app_slug": str(env.get("GITHUB_APP_SLUG") or ""),
+        "github_app_install_url": str(env.get("GITHUB_APP_INSTALL_URL") or ""),
+        "github_app_settings_url": str(env.get("GITHUB_APP_SETTINGS_URL") or ""),
         "runner_name": str(env.get("RUNNER_NAME") or ""),
         "runner_labels": labels,
         "runner_group_id": as_int("RUNNER_GROUP_ID", DEFAULT_RUNNER_GROUP_ID, 1, 100000),
@@ -600,4 +657,58 @@ def display_settings(env):
         "job_cpu_limit": str(env.get("JOB_CPU_LIMIT") if env.get("JOB_CPU_LIMIT") is not None else DEFAULT_JOB_CPU_LIMIT),
         "shm_size_mb": as_int("SHM_SIZE_MB", DEFAULT_SHM_SIZE_MB, 64, 16384),
         "cache_max_gb": as_int("CACHE_MAX_GB", DEFAULT_CACHE_MAX_GB, 0, 1000),
+    }
+
+
+def service_state():
+    """Return the systemd state of the runner unit."""
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "is-active", "github-runner.service"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        return proc.stdout.decode("ascii", "replace").strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def runner_status(base):
+    """Combine the unit state with the last report of the supervisor."""
+    base = state_dir(base)
+    data = read_json(base / RUNNER_STATUS_FILE)
+    state = service_state()
+    active = state in ("active", "reloading")
+    configured = is_configured(load_environment(base), load_secrets(base))
+    if not configured:
+        phase = "not_configured"
+    elif not active:
+        # The report is stale when nothing is there to update it
+        phase = "starting" if state == "activating" else "stopped"
+    else:
+        phase = str(data.get("phase") or "starting")
+    live = active and configured
+    try:
+        last_error = (base / "last-error").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        last_error = ""
+    return {
+        "phase": phase,
+        "configured": configured,
+        "service_active": active,
+        "service_state": state,
+        "since": str(data.get("since") or "") if live else "",
+        "message": str(data.get("message") or "") if live else "",
+        "last_error": last_error.strip()[:2000],
+        "next_retry_at": str(data.get("next_retry_at") or "") if live else "",
+        "runner_name": str(data.get("runner_name") or "") if live else "",
+        "runner_version": str(data.get("runner_version") or ""),
+        "github_status": str(data.get("github_status") or "unknown") if live else "unknown",
+        "github_checked_at": str(data.get("github_checked_at") or "") if live else "",
+        "job": data.get("job") if live else None,
+        "recent_jobs": data.get("recent_jobs") or [],
+        "jobs_total": int(data.get("jobs_total") or 0),
+        "jobs_failed": int(data.get("jobs_failed") or 0),
+        "warnings": data.get("warnings") or [],
     }

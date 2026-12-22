@@ -65,7 +65,7 @@
             "type": "string",
             "maxLength": 20,
             "pattern": "^[0-9]*$",
-            "description": "GitHub App installation ID"
+            "description": "GitHub App installation ID. Leave empty to look it up on GitHub."
         },
         "github_app_private_key": {
             "type": "string",

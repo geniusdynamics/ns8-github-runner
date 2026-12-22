@@ -4,40 +4,32 @@
 #
 # Ephemeral, rootless GitHub Actions runner.
 #
-# Every start mints a fresh single-use JIT configuration (ExecStartPre) and
-# runs the runner container with --jitconfig. The container exits after one
-# job; --rm destroys its filesystem and systemd Restart=always starts a new
-# cycle with a new token. The container filesystem never holds long-lived
-# credentials.
+# run-runner.py stays up as the main process and runs one container per job,
+# each with a new single-use registration. It pauses after a failure by itself,
+# so this unit restarts only when the supervisor dies. The state of the runner
+# is in state/runner-status.json and in the status text of this unit.
 #
 
 [Unit]
 Description=Ephemeral rootless GitHub Actions runner
 Wants=network-online.target podman.socket
 After=network-online.target podman.socket
-# Ephemeral cycling restarts the unit after every job on purpose; do not
-# let the start rate limiter stop the runner after repeated retries.
 StartLimitIntervalSec=0
 
 [Service]
 Type=notify
-NotifyAccess=all
-Environment=PODMAN_SYSTEMD_UNIT=%n
+NotifyAccess=main
 EnvironmentFile=-%S/state/environment
 WorkingDirectory=%S/state
+ExecStart=/usr/bin/python3 %S/bin/run-runner.py %t %S/state
+ExecStopPost=/usr/bin/podman rm -f --ignore github-runner
 Restart=always
-RestartSec=10
-TimeoutStartSec=180
-TimeoutStopSec=75
-# Ensure state/ephemeral.env exists with mode 0600 before podman --env-file.
-# create-module/configure-module/clone-module/restore-module create it too,
-# closing the race when a clone or restore starts the unit early.
-ExecStartPre=/bin/sh -c 'umask 077; mkdir -p %S/state; touch %S/state/ephemeral.env; chmod 600 %S/state/ephemeral.env'
-ExecStartPre=/usr/bin/python3 %S/bin/fetch-jit-token.py %S/state
-ExecStartPre=/bin/rm -f %t/%n.ctr-id
-ExecStart=/usr/bin/python3 %S/bin/run-runner.py %t %S/state %t/%n.ctr-id
-ExecStop=/usr/bin/podman stop --ignore --cidfile=%t/%n.ctr-id -t 60
-ExecStopPost=/usr/bin/podman rm -f --ignore --cidfile=%t/%n.ctr-id
+RestartSec=5
+WatchdogSec=300
+# SIGTERM goes to the supervisor only: it stops the container, lets the runner
+# cancel its job and removes the registration from GitHub.
+KillMode=mixed
+TimeoutStopSec=100
 SyslogIdentifier=%N
 
 [Install]

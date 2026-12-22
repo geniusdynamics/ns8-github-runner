@@ -1,0 +1,62 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "GitHub connection",
+    "$id": "http://nethserver.org/json-schema/task/output/github-runner/check-connection",
+    "description": "Result of the check on GitHub",
+    "type": "object",
+    "required": [
+        "ok",
+        "error",
+        "message",
+        "app",
+        "online_runners",
+        "total_runners",
+        "warnings"
+    ],
+    "properties": {
+        "ok": {
+            "type": "boolean"
+        },
+        "error": {
+            "type": "string"
+        },
+        "message": {
+            "type": "string"
+        },
+        "app": {
+            "type": "object",
+            "required": [
+                "slug",
+                "install_url",
+                "settings_url",
+                "installed"
+            ],
+            "properties": {
+                "slug": {
+                    "type": "string"
+                },
+                "install_url": {
+                    "type": "string"
+                },
+                "settings_url": {
+                    "type": "string"
+                },
+                "installed": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "online_runners": {
+            "type": "integer"
+        },
+        "total_runners": {
+            "type": "integer"
+        },
+        "warnings": {
+            "type": "array",
+            "items": {
+                "type": "string"
+            }
+        }
+    }
+}

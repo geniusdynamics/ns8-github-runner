@@ -1,0 +1,9 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "Check the GitHub connection",
+    "$id": "http://nethserver.org/json-schema/task/input/github-runner/check-connection",
+    "description": "Verify the saved credentials, permissions and target on GitHub",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+}

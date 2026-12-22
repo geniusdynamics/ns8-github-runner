@@ -5,20 +5,4 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 
-set -e
-exec 1>&2
-umask 077
-
-mkdir -p .
-touch ephemeral.env passwords.env
-chmod 600 ephemeral.env passwords.env
-
-systemctl --user daemon-reload
-
-# Restart only instances that already hold credentials (i.e. were configured)
-if grep -qE '^(GITHUB_PAT|GITHUB_APP_PRIVATE_KEY_B64)=.+' passwords.env; then
-    systemctl --user enable --now podman.socket
-    systemctl --user enable github-runner.service
-    systemctl --user reset-failed github-runner.service >/dev/null 2>&1 || true
-    systemctl --user --no-block restart github-runner.service
-fi
+exec start-runner

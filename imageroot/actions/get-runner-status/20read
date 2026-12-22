@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+
+#
+# Copyright (C) 2026 Genius Dynamics
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+# Return what the runner is doing. The UI polls this action: it only reads
+# local state, it never calls GitHub or starts a container.
+
+import json
+import sys
+
+import github_runner_conf as conf
+
+json.dump(conf.runner_status(conf.state_dir()), fp=sys.stdout)

@@ -15,4 +15,4 @@ import sys
 import github_runner_conf as conf
 
 _ = json.load(sys.stdin)
-conf.prepare_state()
+conf.prepare_state(new_identity=True)

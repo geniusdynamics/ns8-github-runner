@@ -6,9 +6,8 @@
 #
 
 # Ensure state files exist with mode 0600 right after module creation.
-# state/ephemeral.env must exist before any systemd start of
-# github-runner.service: the unit passes it to podman --env-file, and
-# ExecStartPre normally writes the fresh JIT token there.
+# The supervisor writes the single-use JIT configuration to
+# state/ephemeral.env before it starts each container.
 
 import json
 import sys
@@ -16,4 +15,4 @@ import sys
 import github_runner_conf as conf
 
 _ = json.load(sys.stdin)
-conf.prepare_state()
+conf.prepare_state(new_identity=True)
