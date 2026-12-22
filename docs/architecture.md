@@ -56,6 +56,10 @@ Each cycle:
    - volumes `runner-cache` and `runner-buildcache` with a shared SELinux label
      (`:z`): `get-configuration` and `clear-cache` mount them too, and a private
      label would lock a running job out;
+   - an unnamed volume for the storage of `buildah` and `podman` inside the job,
+     removed with the container;
+   - on SELinux nodes the type `container_engine_t`, made for containers that
+     run other containers;
    - optional rootless `podman.sock` mount plus `DOCKER_HOST`.
 3. The supervisor parses the console of the runner, the only reliable source,
    and writes `state/runner-status.json`. The phases are `starting`,

@@ -31,9 +31,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
+        aardvark-dns \
+        buildah \
         build-essential \
         bzip2 \
         ca-certificates \
+        catatonit \
+        crun \
         curl \
         file \
         gettext-base \
@@ -42,18 +46,24 @@ RUN set -eux; \
         gnupg \
         jq \
         libatomic1 \
+        libcap2-bin \
         libicu74 \
         libkrb5-3 \
         liblttng-ust1t64 \
         libssl3t64 \
+        netavark \
+        openjdk-17-jdk-headless \
         openssh-client \
+        podman \
         procps \
         python3 \
         python3-pip \
         python3-venv \
         rsync \
+        skopeo \
         sudo \
         tar \
+        uidmap \
         unzip \
         wget \
         xz-utils \
@@ -82,6 +92,34 @@ RUN set -eux; \
     echo "runner ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/runner; \
     chmod 0440 /etc/sudoers.d/runner
 
+# Let jobs run buildah and podman inside this rootless container:
+# - the subordinate IDs must fit in the 65536 that the container has;
+# - newuidmap works here with file capabilities only: as a setuid program it
+#   would need CAP_SYS_ADMIN;
+# - containers.conf shares the namespaces that cannot be created again.
+# The image storage is a volume that lasts one job, see run-runner.py.
+RUN set -eux; \
+    printf 'runner:1:999\nrunner:1001:64535\n' > /etc/subuid; \
+    cp /etc/subuid /etc/subgid; \
+    chmod 0755 /usr/bin/newuidmap /usr/bin/newgidmap; \
+    setcap cap_setuid=ep /usr/bin/newuidmap; \
+    setcap cap_setgid=ep /usr/bin/newgidmap
+COPY containers.conf /etc/containers/containers.conf
+ENV BUILDAH_ISOLATION=chroot
+
+# Android SDK at the path of GitHub-hosted runners. It lives in the tool cache,
+# so that downloaded packages survive the job. sdkmanager fetches itself on
+# first use: the SDK licence does not allow shipping it in this image.
+COPY --chmod=0755 android-sdkmanager /usr/local/lib/android/bootstrap/sdkmanager
+RUN set -eux; \
+    ln -s /home/runner/_work/_tool/android-sdk /usr/local/lib/android/sdk; \
+    ln -s "/usr/lib/jvm/java-17-openjdk-$(dpkg --print-architecture)" /usr/lib/jvm/java-17
+ENV ANDROID_HOME=/usr/local/lib/android/sdk \
+    ANDROID_SDK_ROOT=/usr/local/lib/android/sdk \
+    JAVA_HOME=/usr/lib/jvm/java-17 \
+    JAVA_HOME_17_X64=/usr/lib/jvm/java-17 \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/lib/android/sdk/cmdline-tools/latest/bin:/usr/local/lib/android/sdk/platform-tools
+
 WORKDIR /home/runner
 
 # Download and verify the pinned GitHub Actions runner release.
@@ -103,10 +141,12 @@ RUN set -eux; \
     ./bin/installdependencies.sh; \
     apt-get purge -y --auto-remove >/dev/null 2>&1 || true; \
     rm -rf /var/lib/apt/lists/*; \
-    mkdir -p _work/_tool .buildx-cache; \
+    mkdir -p _work/_tool .buildx-cache .local/share/containers; \
     chown -R runner:runner /home/runner
 
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
 
 USER runner
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+# The init process is part of the image: "podman run --init" mounts the one of
+# the node, which SELinux does not let container_engine_t execute.
+ENTRYPOINT ["/usr/bin/catatonit", "--", "/usr/local/bin/entrypoint.sh"]

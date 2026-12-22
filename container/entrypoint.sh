@@ -32,6 +32,15 @@ for dir in /home/runner/_work/_tool /home/runner/.buildx-cache; do
     fi
 done
 
+# The Android SDK is in the tool cache, which starts empty and can be cleared.
+# Offer sdkmanager at its usual path; it downloads itself when a job needs it.
+ANDROID_TOOLS=/home/runner/_work/_tool/android-sdk/cmdline-tools/latest/bin
+if [[ ! -e "${ANDROID_TOOLS}/sdkmanager" ]]; then
+    mkdir -p "${ANDROID_TOOLS}" \
+        && ln -sf /usr/local/lib/android/bootstrap/sdkmanager "${ANDROID_TOOLS}/sdkmanager" \
+        || echo "WARNING: cannot prepare the Android SDK directory" >&2
+fi
+
 # Prune the persistent BuildKit cache before starting a new job when it
 # exceeds CACHE_MAX_GB (0 disables automatic pruning).
 CACHE_DIR="/home/runner/.buildx-cache"

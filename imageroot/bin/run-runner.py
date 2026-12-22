@@ -110,7 +110,11 @@ def runner_image(env):
     return image
 
 
-def build_podman_args(env, runtime_dir, state_dir, controllers=None):
+def selinux_enabled():
+    return os.path.exists("/sys/fs/selinux/enforce")
+
+
+def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=False):
     """Return (podman command, warning codes) for one runner container."""
     ephemeral = Path(state_dir) / "ephemeral.env"
     if not ephemeral.is_file():
@@ -121,7 +125,6 @@ def build_podman_args(env, runtime_dir, state_dir, controllers=None):
         PODMAN,
         "run",
         "--rm",
-        "--init",
         "--replace",
         "--sdnotify=ignore",
         "--cgroups=no-conmon",
@@ -141,6 +144,9 @@ def build_podman_args(env, runtime_dir, state_dir, controllers=None):
         # running job on SELinux nodes.
         "--volume=runner-cache:/home/runner/_work/_tool:z",
         "--volume=runner-buildcache:/home/runner/.buildx-cache:z",
+        # Image storage of buildah and podman inside the job. It must not be on
+        # the overlay of the container; an unnamed volume goes away with it.
+        "--volume=/home/runner/.local/share/containers",
     ]
 
     # Podman refuses to start a container with a limit that systemd has not
@@ -171,6 +177,10 @@ def build_podman_args(env, runtime_dir, state_dir, controllers=None):
             "--security-opt=label=disable",
             "--env=DOCKER_HOST=unix:///var/run/docker.sock",
         ])
+    elif selinux:
+        # The SELinux type made for containers that run buildah or podman. The
+        # default one forbids some of the mounts they need in the container.
+        args.append("--security-opt=label=type:container_engine_t")
 
     args.append(runner_image(env))
     return args, warnings
@@ -490,7 +500,7 @@ class Supervisor:
             env = dict(os.environ)
             env.update(conf.load_environment(self.state_dir))
             args, warnings = build_podman_args(
-                env, self.runtime_dir, self.state_dir, delegated_controllers()
+                env, self.runtime_dir, self.state_dir, delegated_controllers(), selinux_enabled()
             )
             self.status.update(warnings=warnings)
             for warning in warnings:

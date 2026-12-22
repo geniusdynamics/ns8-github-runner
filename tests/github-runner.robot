@@ -322,7 +322,11 @@ Check the runner runs jobs one after the other
     ...    return_rc=True  return_stdout=False
     Should Be Equal As Integers    ${rc}  0
     Run action    restart-runner
-    ${status} =    Wait Until Keyword Succeeds    60x    2s    Runner has completed jobs    2
+    # The first job also builds images and downloads the Android tools
+    ${status} =    Wait Until Keyword Succeeds    150x    2s    Runner has completed jobs    2
+    ${output}  ${rc} =    Execute Command    runagent -m ${module_id} podman run --rm --user=1000 --userns=keep-id:uid=1000,gid=1000 --volume=runner-cache:/data:z --entrypoint cat ${runner_image} /data/build.log
+    ...    return_rc=True
+    Should Contain    ${output}    BUILD-OK    ${output}
     Should Be Equal    ${status}[recent_jobs][0][name]    ci probe
     Should Be Equal    ${status}[recent_jobs][0][result]    Succeeded
     Should Be Equal As Integers    ${status}[jobs_failed]    0
