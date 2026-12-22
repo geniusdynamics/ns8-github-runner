@@ -10,10 +10,14 @@ runner. Multiple instances can be installed on the same node or spread over work
 - **One job per container, JIT registration**: before every start a single-use
   `encoded_jit_config` is minted through the GitHub REST API. The runner starts with
   `./run.sh --jitconfig`, executes exactly one job, exits, and the container filesystem is
-  destroyed. systemd immediately starts a fresh container with a new token.
+  destroyed. A supervisor immediately starts a fresh container with a new registration.
+- **One-click GitHub App**: the Settings page creates a private GitHub App with the single
+  permission it needs, and saves its ID and private key. No copy and paste.
+- **Live status**: the UI shows whether the runner is connected, which job it is running, the last
+  jobs, and what went wrong when it is not working.
 - **Rootless isolation**: no Docker daemon, no root, no privileged container; one dedicated
   module user per runner instance.
-- **Dual authentication**: fine-grained personal access token or GitHub App installation.
+- **Dual authentication**: GitHub App or fine-grained personal access token.
 - **Multi-instance and multi-node**: install or clone the module to add parallel runners.
 - **Optional rootless Podman socket**: expose the module user's `podman.sock` as
   `/var/run/docker.sock` so workflows can use the Docker CLI and BuildKit for image builds.
@@ -35,8 +39,12 @@ runner. Multiple instances can be installed on the same node or spread over work
 - A **dedicated worker node** is strongly recommended for CI runners. Never attach this runner to
   a public repository: workflow code from forks can execute on the node.
 
-The runner application is pinned in the module image (`actions/runner` **2.339.0**,
-Ubuntu 24.04 base, Docker CLI 29.x + Buildx). The module image declares the app image in
+The runner application is pinned in the module image (`actions/runner` **2.339.1**, Ubuntu 24.04
+base). Jobs find the usual tools: git, git-lfs, a C/C++ toolchain, Python 3, jq, rsync, the GitHub
+CLI, the Docker CLI with Buildx and Compose, and passwordless `sudo` to install more with `apt-get`.
+It is not a copy of the GitHub-hosted image: languages come from actions such as `setup-node`, whose
+downloads stay in the tool cache. GitHub stops accepting old runner versions after some months, so
+keep the module updated. The module image declares the app image in
 `org.nethserver.images`, so NS8 pulls it automatically on install and update.
 
 ## Install
@@ -52,49 +60,40 @@ add-module ghcr.io/geniusdynamics/github-runner:latest 1
 
 The command prints the instance name, for example `github-runner1`.
 
-## GitHub authentication and minimum permissions
+## GitHub authentication
 
-The module talks to the GitHub REST API to mint a JIT configuration before every job. Use either a
-fine-grained personal access token or a GitHub App. Use a **dedicated token or App** for the runner,
-not a personal admin token.
-
-### Option A: Fine-grained personal access token (PAT)
-
-Create a fine-grained PAT in GitHub **Settings → Developer settings → Personal access tokens →
-Fine-grained tokens**.
-
-The required permissions depend on the runner target:
+The module calls the GitHub REST API to register a single-use runner before every job. The
+permission it needs depends on the target, not on the kind of credential:
 
 | Runner target | Required permission |
 | :--- | :--- |
-| **Repository runner** (`https://github.com/owner/repo`) | **Administration: Read & Write** (repository permission) |
-| **Organization runner** (`https://github.com/org`) | **Self-hosted runners: Read & Write** (organization permission) |
+| **Repository** (`https://github.com/owner/repo`) | repository permission **Administration: Read and write** |
+| **Organization** (`https://github.com/org`) | organization permission **Self-hosted runners: Read and write** |
 
-Select only the repositories/organization that need the runner, then copy the token
-(`github_pat_...`). Classic PATs are not recommended; their broader scopes grant more access than
-the runner needs.
+GitHub has no account-level runners for personal accounts: use the URL of a repository.
 
-### Option B: GitHub App (recommended for organizations)
+### Option A: GitHub App (recommended)
 
-Create a GitHub App (organization or personal account) with the organization permission
-**Self-hosted runners: Read & Write**, install it on the organization/account that owns the target
-repositories, and generate a private key.
+In **Settings**, enter the repository or organization URL and click **Create the GitHub App**:
 
-You need:
+1. GitHub opens in a new tab with a private App ready to be created, with the permission above only
+   and no webhook. Confirm. For a target owned by an organization you must be one of its owners.
+2. Back in Settings, click **Install the App on GitHub** and choose the repository or organization.
+3. The runner connects by itself in a few seconds.
 
-- **App ID** (numeric, on the App settings page),
-- **Installation ID** (numeric, from the installation URL or
-  `GET /app/installations`),
-- **Private key** in PEM format (`-----BEGIN ... PRIVATE KEY-----`).
+GitHub sends your browser back to the cluster-admin page, not to the node: the node needs no public
+address. The browser hands over a one-time code, which the module exchanges for the App ID and
+private key.
 
-The module stores the private key Base64-encoded inside `state/passwords.env` (mode 0600) so it can
-be passed safely through NS8 state files. It uses the host `openssl` command to sign the short-lived
-App JWT; no extra Python packages are required.
+To use an App you already have, open **Use a GitHub App you already have** and enter its App ID and
+private key. The installation ID is optional: it is looked up on GitHub.
 
-The GitHub App permission required by this module is **Self-hosted runners: Read & Write**. The App
-must be installed on the organization/account with access to the repositories whose workflows will
-use the runner. Fine-grained PATs use **Administration: Read & Write** for repository runners or
-**Self-hosted runners: Read & Write** for organization runners, as documented above.
+### Option B: Fine-grained personal access token
+
+In **Settings**, enter the URL, choose the token option and click **Create the token on GitHub**. The
+GitHub page opens with name, owner, expiration and permission already filled in. For a repository
+runner, select the repository under **Repository access**. Generate the token and paste it in
+Settings. A token stops working when it expires, and when its owner leaves the organization.
 
 ## Configure
 
@@ -104,8 +103,7 @@ Open the instance **Settings** and fill in:
 
 - **Repository or organization URL**: `https://github.com/owner/repo` for a repository runner, or
   `https://github.com/org` for an organization runner. GitHub Enterprise Server URLs are accepted.
-- **Authentication**: PAT or GitHub App, then the corresponding secret fields. A secret already
-  saved is kept when its field is left blank.
+- **Authentication**: see above. A secret already saved is kept when its field is left blank.
 - **Runner labels**: comma-separated custom labels. `self-hosted` is added automatically. The default
   is `self-hosted,linux,x64,ns8`, so a workflow can use
   `runs-on: [self-hosted, linux, ns8]`.
@@ -113,9 +111,10 @@ Open the instance **Settings** and fill in:
 - **Resource limits**, **runner group ID**, **BuildKit cache size** and optional **Podman socket**
   under **Resource limits and advanced options**.
 
-The Save action writes the settings and restarts the runner. A GitHub API error (wrong token,
-missing permission, unreachable server) does not roll back the saved settings: it is shown in the
-Settings page and stored in `state/last-error`; fix the credentials and save again.
+Save writes the settings and restarts the runner; a job in progress is cancelled. The status box at
+the top of the page then shows whether the runner has connected, and the reason when it has not.
+**Check connection** verifies credentials and permissions on GitHub and warns about conditions that
+leave jobs queued, such as a runner group that excludes public repositories.
 
 ### From the CLI
 
@@ -142,13 +141,11 @@ PEM_CONTENT=$(cat /path/to/private-key.pem)
 api-cli run module/github-runner1/configure-module --data "$(jq -n \
   --arg url "https://github.com/my-org" \
   --arg app_id "123456" \
-  --arg inst_id "78901234" \
   --arg pem "$PEM_CONTENT" \
   '{
     github_url: $url,
     auth_mode: "app",
     github_app_id: $app_id,
-    github_app_installation_id: $inst_id,
     github_app_private_key: $pem,
     runner_labels: "self-hosted,linux,x64,ns8",
     expose_podman_socket: false,
@@ -157,10 +154,13 @@ api-cli run module/github-runner1/configure-module --data "$(jq -n \
   }')"
 ```
 
-Read back the non-secret configuration, live service state and cache usage:
+Read back the non-secret configuration, what the runner is doing, and the result of a check on
+GitHub:
 
 ```bash
 api-cli run module/github-runner1/get-configuration --data '{}'
+api-cli run module/github-runner1/get-runner-status --data '{}'
+api-cli run module/github-runner1/check-connection --data '{}'
 ```
 
 Secret values are never returned. The PAT and private key are reported only as
@@ -184,38 +184,40 @@ jobs:
       - run: make test
 ```
 
-To use the per-instance rootless Podman socket and the persistent BuildKit cache, enable
-**Expose rootless Podman socket to jobs**, then use the Docker CLI from a shell step. The cache
-directory `/home/runner/.buildx-cache` is persistent and is excluded from NS8 backups:
+To build container images, enable **Expose rootless Podman socket to jobs**. `docker build`,
+`docker compose build` and `docker buildx build` then work as they do with Docker:
 
 ```yaml
       - name: Build and push an image
         run: |
           echo "${{ secrets.REGISTRY_TOKEN }}" | \
             docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker buildx build \
-            --cache-from type=local,src=/home/runner/.buildx-cache \
-            --cache-to type=local,dest=/home/runner/.buildx-cache-new,mode=max \
-            -t ghcr.io/${{ github.repository }}:latest --push .
-          rm -rf /home/runner/.buildx-cache
-          mv /home/runner/.buildx-cache-new /home/runner/.buildx-cache
+          docker build -t ghcr.io/${{ github.repository }}:latest .
+          docker push ghcr.io/${{ github.repository }}:latest
 ```
 
-`docker pull`, `docker build`, `docker buildx build` and `docker push` talk to the module user's
-rootless Podman daemon. GitHub **container actions** (`uses: docker://...`) and **service containers**
-may not work with this setup: they bind-mount paths inside the ephemeral runner container (for
-example `/home/runner/_work/...`) that the host Podman daemon cannot see. Use shell steps and image
-builds for those workflows, or run the required tools directly in the runner image. The socket is
-off by default.
+Podman has no built-in BuildKit, so the runner keeps a builder container (`buildx_buildkit_ns8-builder0`)
+in the storage of the module user. It stays up between jobs and holds the layer cache.
+
+**Not supported**: `container:` jobs, `services:` and `uses: docker://...`. They bind-mount the
+workspace, which exists only inside the ephemeral runner container, where the Podman of the node
+cannot see it. Virtual machines (KVM) are not available either.
 
 ## Ephemeral lifecycle
 
-1. systemd starts `github-runner.service` and runs `ExecStartPre=fetch-jit-token.py`.
-2. The script authenticates (PAT or GitHub App), requests a **single-use** JIT configuration for
-   one runner, and writes `state/ephemeral.env` with mode 0600.
-3. `run-runner.py` starts the app image with `--jitconfig`. The runner is ephemeral, accepts one
-   job, and exits.
-4. The container is removed (`--rm`); systemd `Restart=always` starts a new cycle with a new token.
+`github-runner.service` runs a supervisor (`run-runner.py`), which repeats this cycle:
+
+1. It authenticates (GitHub App or PAT), registers a **single-use** runner, and writes its
+   configuration to `state/ephemeral.env` with mode 0600.
+2. It starts the app image with `--jitconfig` and follows the console of the runner: connected,
+   running a job, job completed. The file is emptied as soon as the runner has connected.
+3. The runner accepts one job and exits; the container is removed (`--rm`).
+4. The next cycle starts at once after a job, or after a pause of 10 seconds to 5 minutes when
+   something failed.
+
+While the runner waits for a job, the supervisor asks GitHub every ten minutes whether it is still
+online, and replaces it when it is not. A runner that has not taken a job is removed from GitHub when
+the service stops, so that no offline runners pile up.
 
 The runner container never stores long-lived GitHub credentials. `state/ephemeral.env` is truncated
 to an empty 0600 file before each GitHub request, so a failed start cannot reuse an old token.
@@ -227,17 +229,13 @@ to an empty 0600 file before each GitHub request, so a failed start cannot reuse
 | `state/environment` | non-secret settings (URL, labels, limits, App ID) | always included by NS8 core |
 | `state/passwords.env` | PAT or Base64 GitHub App private key (0600) | included via `state-include.conf` |
 | `state/ephemeral.env` | single-use JIT config (0600) | **not included** (transient) |
-| `state/last-error`, `state/jit-status.json` | last error / last token metadata | **not included** (transient) |
+| `state/runner-status.json` | phase, current job, recent jobs | **not included** (transient) |
+| `state/last-error`, `state/jit-status.json` | last error / last registration | **not included** (transient) |
 | `runner-cache` volume | tool cache (`/home/runner/_work/_tool`) | **not included** (cache) |
 | `runner-buildcache` volume | BuildKit cache (`/home/runner/.buildx-cache`) | **not included** (cache) |
 
-**Clone/restore race protection:** `state/ephemeral.env` must exist before Podman reads
-`--env-file=%S/state/ephemeral.env`. `ExecStartPre` writes it immediately before `ExecStart`, but a
-clone (`clone-module`) or restore (`restore-module`) can start the unit while the state directory is
-being assembled. The module therefore creates `state/` and an empty `state/ephemeral.env` with mode
-0600 in `create-module`, `configure-module`, the clone and restore hooks, and again in the unit's
-first `ExecStartPre`. Podman never sees a missing env-file, even if the very first start happens
-during cloning or restoration.
+A clone or a restored instance starts without the transient files of its source, so it never removes
+the runner that the source has registered.
 
 ## Cache management
 
@@ -265,7 +263,8 @@ base images and the runner app image stay cached for fast restarts.
   control the module user's rootless Podman daemon. That daemon can bind-mount the module state
   directory, including `state/passwords.env` and the GitHub credential. Enable it only for private
   repositories whose workflow changes are reviewed. Keep it disabled for shell-only CI.
-- The runner is unprivileged and rootless. Do not add privileged containers or host mounts to the
+- The runner is unprivileged and rootless. `sudo` gives a job root inside its own container, which is
+  an unprivileged subordinate UID on the node. Do not add privileged containers or host mounts to the
   app image.
 - Secrets are stored only in 0600 files, never in Redis or `state/environment`. The UI receives only
   boolean flags. `state/passwords.env` is included in NS8 backups; protect the backup repository.
@@ -283,8 +282,11 @@ runagent -m github-runner1 systemctl --user status github-runner.service
 # logs (JIT registration, container output, errors)
 journalctl --user -u github-runner.service -f
 
-# last recorded error
-runagent -m github-runner1 cat last-error
+# what the runner is doing, recent jobs and last error
+api-cli run module/github-runner1/get-runner-status --data '{}'
+
+# restart the runner now
+api-cli run module/github-runner1/restart-runner --data '{}'
 
 # clear caches
 api-cli run module/github-runner1/clear-cache --data '{}'
@@ -293,21 +295,29 @@ api-cli run module/github-runner1/clear-cache --data '{}'
 remove-module --no-preserve github-runner1
 ```
 
-A runner keeps retrying with `RestartSec=10` if GitHub is temporarily unreachable. Fix incorrect
-credentials in Settings and save; the unit is restarted with the new settings.
+### Troubleshooting
+
+- **The runner is Ready but a job stays queued**: compare `runs-on` with the labels in Settings; the
+  runner must have all of them. For organization runners, run **Check connection**: the default runner
+  group excludes public repositories.
+- **Waiting for the GitHub App**: the App exists but is not installed on the target.
+- **HTTP 403**: the token or App has the wrong permission for the target, see the table above. After
+  you change the permissions of an App, accept them in its installation page too.
+- **A limit is not applied**: the operating system does not delegate that cgroup controller to module
+  users. The runner works without the limit.
 
 ## Development and testing
 
-Python unit tests cover URL/credential validation, secret preservation, JIT PAT/App flows against a
-mock GitHub API, file permissions, and the Podman argument builder:
+Python unit tests cover URL/credential validation, secret preservation, PAT/App flows and App
+creation against a mock GitHub API, file permissions, and the supervisor with a scripted Podman:
 
 ```bash
 python3 -m unittest discover -s tests/unit -v
 ```
 
 The QEMU CI suite installs the module, checks defaults and validation, verifies secrets and cache
-files are 0600, exercises `configure-module` without live GitHub credentials, runs the JIT fetcher
-against a local mock API for both PAT and App modes, tests cache clearing, and removes the module:
+files are 0600, creates and connects a GitHub App against a local mock API, runs jobs in the real app
+image with a scripted `run.sh`, tests error reporting and cache clearing, and removes the module:
 
 ```bash
 robot --dryrun --output NONE --report NONE --log NONE tests/*.robot
