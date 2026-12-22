@@ -41,7 +41,8 @@ runner. Multiple instances can be installed on the same node or spread over work
 
 The runner application is pinned in the module image (`actions/runner` **2.339.1**, Ubuntu 24.04
 base). Jobs find the usual tools: git, git-lfs, a C/C++ toolchain, Python 3, jq, rsync, the GitHub
-CLI, the Docker CLI with Buildx and Compose, and passwordless `sudo` to install more with `apt-get`.
+CLI, `buildah`, `podman` and `skopeo`, Java 17, the Android SDK manager, the Docker CLI with Buildx and
+Compose, and passwordless `sudo` to install more with `apt-get`.
 It is not a copy of the GitHub-hosted image: languages come from actions such as `setup-node`, whose
 downloads stay in the tool cache. GitHub stops accepting old runner versions after some months, so
 keep the module updated. The module image declares the app image in
@@ -184,7 +185,26 @@ jobs:
       - run: make test
 ```
 
-To build container images, enable **Expose rootless Podman socket to jobs**. `docker build`,
+### Container images
+
+`buildah`, `podman build`, `podman run` and `skopeo` work in every job, without the Podman socket and
+without extra privileges. The `build-images.sh` script of an NS8 module runs as it is:
+
+```yaml
+      - uses: actions/checkout@v4
+      - run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | \
+            buildah login -u "${{ github.actor }}" --password-stdin ghcr.io
+          ./build-images.sh
+```
+
+They run inside the job container and their images are deleted with it, so each job pulls its base
+images again. Containers started by a job share its network: ports need no publishing.
+
+### Docker commands
+
+The node has no Docker engine. To use the `docker` command with the Podman of the module user, enable
+**Expose rootless Podman socket to jobs**. `docker build`,
 `docker compose build` and `docker buildx build` then work as they do with Docker:
 
 ```yaml
@@ -198,6 +218,27 @@ To build container images, enable **Expose rootless Podman socket to jobs**. `do
 
 Podman has no built-in BuildKit, so the runner keeps a builder container (`buildx_buildkit_ns8-builder0`)
 in the storage of the module user. It stays up between jobs and holds the layer cache.
+
+### Android apps
+
+`sdkmanager`, `ANDROID_HOME` and `ANDROID_SDK_ROOT` are where GitHub-hosted runners have them
+(`/usr/local/lib/android/sdk`), and Java 17 is the default:
+
+```yaml
+      - uses: actions/checkout@v4
+      - run: |
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - run: ./gradlew assembleRelease
+```
+
+The Android command line tools are downloaded from Google the first time a job calls `sdkmanager`. They
+and the SDK packages stay in the tool cache for the next jobs. You accept the licences of Google, as in
+the example; the module does not accept them for you. Large apps need more than the default memory
+limit of 4 GB: raise it in Settings when Gradle is killed. The Android build tools exist for `amd64`
+only, and emulators need KVM, which is not available.
+
+### Limits
 
 **Not supported**: `container:` jobs, `services:` and `uses: docker://...`. They bind-mount the
 workspace, which exists only inside the ephemeral runner container, where the Podman of the node

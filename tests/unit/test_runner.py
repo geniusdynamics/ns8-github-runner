@@ -483,7 +483,10 @@ class RunRunnerTests(unittest.TestCase):
         self.assertIn("--shm-size=512m", args)
         self.assertIn("--volume=runner-cache:/home/runner/_work/_tool:z", args)
         self.assertIn("--volume=runner-buildcache:/home/runner/.buildx-cache:z", args)
-        self.assertNotIn("--security-opt=label=disable", args)
+        self.assertIn("--volume=/home/runner/.local/share/containers", args)
+        self.assertFalse(any(a.startswith("--security-opt") for a in args))
+        args, _warnings = self.mod.build_podman_args(env, "/run/user/1005", self.state, None, True)
+        self.assertIn("--security-opt=label=type:container_engine_t", args)
         self.assertEqual(args[-1], "ghcr.io/geniusdynamics/github-runner-app:v1")
 
         env["EXPOSE_PODMAN_SOCKET"] = "true"
