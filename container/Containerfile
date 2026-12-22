@@ -9,40 +9,54 @@
 # user namespace maps it to the NS8 module user via --userns=keep-id.
 #
 # Runner version and both linux checksums come from the official release:
-#   https://github.com/actions/runner/releases/tag/v2.339.0
+#   https://github.com/actions/runner/releases/tag/v2.339.1
 # Keep RUNNER_VERSION and RUNNER_SHA256_* in sync when updating.
 #
 
 FROM docker.io/library/ubuntu:24.04
 
-ARG RUNNER_VERSION=2.339.0
-ARG RUNNER_SHA256_X64=f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599
-ARG RUNNER_SHA256_ARM64=e129f0ffb318df105d5bfe077981e1e064fda500be5e9f115574f490d0e21429
+ARG RUNNER_VERSION=2.339.1
+ARG RUNNER_SHA256_X64=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f
+ARG RUNNER_SHA256_ARM64=e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0
 
 ENV DEBIAN_FRONTEND=noninteractive \
     RUNNER_MANUALLY_TRAP_SIG=1 \
-    ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT=1 \
+    ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE=1 \
     RUNNER_TOOL_CACHE=/home/runner/_work/_tool
 
-# Base tools, runner runtime libraries, and Docker CLI + Buildx plugin.
+# Runner runtime libraries, the tools that workflows usually expect from a
+# GitHub-hosted runner, and the Docker CLI with its Buildx and Compose plugins.
 # The Docker CLI talks to the module user's rootless Podman socket when
 # expose_podman_socket is enabled (DOCKER_HOST=/var/run/docker.sock).
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
+        build-essential \
+        bzip2 \
         ca-certificates \
         curl \
+        file \
+        gettext-base \
         git \
+        git-lfs \
+        gnupg \
         jq \
         libatomic1 \
         libicu74 \
         libkrb5-3 \
         liblttng-ust1t64 \
         libssl3t64 \
+        openssh-client \
         procps \
+        python3 \
+        python3-pip \
+        python3-venv \
+        rsync \
         sudo \
         tar \
         unzip \
+        wget \
+        xz-utils \
         zip \
         zlib1g \
         zstd; \
@@ -50,21 +64,30 @@ RUN set -eux; \
     curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc; \
     chmod a+r /etc/apt/keyrings/docker.asc; \
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" > /etc/apt/sources.list.d/docker.list; \
+    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli.gpg; \
+    chmod a+r /etc/apt/keyrings/githubcli.gpg; \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list; \
     apt-get update; \
-    apt-get install -y --no-install-recommends docker-ce-cli docker-buildx-plugin; \
+    apt-get install -y --no-install-recommends docker-ce-cli docker-buildx-plugin docker-compose-plugin gh; \
     rm -rf /var/lib/apt/lists/*
 
 # Ubuntu 24.04 ships an 'ubuntu' user with UID 1000: remove it so the runner
 # owns UID 1000 (the UID mapped to the NS8 module user by keep-id).
+# Workflows use "sudo apt-get install" as on GitHub-hosted runners. Root in
+# this container is an unprivileged subordinate UID of the module user, and
+# the container is destroyed after the job.
 RUN set -eux; \
     userdel -r ubuntu 2>/dev/null || true; \
     useradd -m -u 1000 -s /bin/bash runner; \
-    echo "runner ALL=(ALL) NOPASSWD: /usr/bin/chown" > /etc/sudoers.d/runner-chown; \
-    chmod 0440 /etc/sudoers.d/runner-chown
+    echo "runner ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/runner; \
+    chmod 0440 /etc/sudoers.d/runner
 
 WORKDIR /home/runner
 
 # Download and verify the pinned GitHub Actions runner release.
+# _work must exist here: it is the parent of the runner-cache mount point, and
+# Podman would create it owned by root. The runner would come online and then
+# fail every job, because it cannot create the job workspace.
 RUN set -eux; \
     arch="$(dpkg --print-architecture)"; \
     case "$arch" in \
@@ -80,6 +103,7 @@ RUN set -eux; \
     ./bin/installdependencies.sh; \
     apt-get purge -y --auto-remove >/dev/null 2>&1 || true; \
     rm -rf /var/lib/apt/lists/*; \
+    mkdir -p _work/_tool .buildx-cache; \
     chown -R runner:runner /home/runner
 
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh

@@ -7,12 +7,17 @@
 # Validates ENCODED_JIT_CONFIG, prepares the persistent cache directories,
 # prunes the BuildKit cache if over CACHE_MAX_GB, wires docker -> rootless
 # Podman socket when present, and runs ./run.sh --jitconfig until one job
-# finishes (the container is then removed and systemd starts a new token).
+# finishes. The supervisor (run-runner.py) then starts a new container.
 
 set -euo pipefail
 
 if [[ -z "${ENCODED_JIT_CONFIG:-}" ]]; then
-    echo "ERROR: ENCODED_JIT_CONFIG is missing. Ensure fetch-jit-token.py ran before the container started." >&2
+    echo "ERROR: ENCODED_JIT_CONFIG is missing. The supervisor must register the runner before it starts the container." >&2
+    exit 1
+fi
+
+if [[ ! -w /home/runner/_work ]]; then
+    echo "ERROR: the work directory /home/runner/_work is not writable by $(id -un)." >&2
     exit 1
 fi
 
@@ -42,43 +47,27 @@ if [[ "${CACHE_MAX_GB}" =~ ^[0-9]+$ ]] && (( CACHE_MAX_GB > 0 )); then
 fi
 
 # When expose_podman_socket is enabled the module mounts its rootless Podman
-# socket as /var/run/docker.sock and sets DOCKER_HOST.
+# socket as /var/run/docker.sock and sets DOCKER_HOST. Podman has no built-in
+# BuildKit, so image builds need a builder container. It stays up between jobs
+# and keeps its layer cache; default-load makes "docker build" store the image
+# like it does with Docker.
 if [[ -S "/var/run/docker.sock" ]]; then
     export DOCKER_HOST="${DOCKER_HOST:-unix:///var/run/docker.sock}"
-    if command -v docker >/dev/null 2>&1; then
-        if ! docker buildx inspect ns8-builder >/dev/null 2>&1; then
-            docker buildx create --name ns8-builder --driver docker --use >/dev/null 2>&1 || true
-        else
-            docker buildx use ns8-builder >/dev/null 2>&1 || true
-        fi
+    if docker buildx create --name ns8-builder --driver docker-container \
+        --driver-opt default-load=true >/dev/null; then
+        export BUILDX_BUILDER=ns8-builder
+    else
+        echo "WARNING: cannot prepare the image builder; docker build may fail" >&2
     fi
 fi
 
-cleanup() {
-    echo "Received shutdown signal; forwarding to GitHub Actions runner..." >&2
-    if [[ -n "${RUNNER_PID:-}" ]]; then
-        kill -TERM "${RUNNER_PID}" 2>/dev/null || true
-        wait "${RUNNER_PID}" 2>/dev/null || true
-    fi
-}
-trap cleanup SIGTERM SIGINT
-
 cd /home/runner
 
-# Keep the single-use JIT config in a shell variable, clear the exported
-# environment variable, and pass it to the runner. The runner is ephemeral:
-# it registers in memory, executes one job, then exits and is destroyed with
-# the container.
+# Keep the single-use JIT config out of the environment of the job.
 jit_config="${ENCODED_JIT_CONFIG}"
 unset ENCODED_JIT_CONFIG
 
-./run.sh --jitconfig "${jit_config}" &
-RUNNER_PID=$!
-unset jit_config
-
-set +e
-wait "${RUNNER_PID}"
-EXIT_CODE=$?
-set -e
-echo "Ephemeral runner exited with code ${EXIT_CODE}."
-exit "${EXIT_CODE}"
+# exec, not a background job: bash starts background jobs with SIGINT ignored,
+# and SIGINT is how run.sh stops the runner. It would then sit there until it
+# is killed, without cancelling its job.
+exec ./run.sh --jitconfig "${jit_config}"
