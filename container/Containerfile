@@ -36,6 +36,7 @@ RUN set -eux; \
         build-essential \
         bzip2 \
         ca-certificates \
+        catatonit \
         crun \
         curl \
         file \
@@ -146,4 +147,6 @@ RUN set -eux; \
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
 
 USER runner
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+# The init process is part of the image: "podman run --init" mounts the one of
+# the node, which SELinux does not let container_engine_t execute.
+ENTRYPOINT ["/usr/bin/catatonit", "--", "/usr/local/bin/entrypoint.sh"]

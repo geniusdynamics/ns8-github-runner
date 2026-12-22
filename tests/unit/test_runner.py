@@ -476,6 +476,8 @@ class RunRunnerTests(unittest.TestCase):
         self.assertIn("--userns=keep-id:uid=1000,gid=1000", args)
         self.assertIn("--user=1000", args)
         self.assertIn("--log-driver=none", args)
+        # The init of the node cannot run with the SELinux type set below
+        self.assertNotIn("--init", args)
         self.assertIn("--env-file=%s" % (self.state / "ephemeral.env"), args)
         self.assertIn("--env=CACHE_MAX_GB=15", args)
         self.assertIn("--memory=4g", args)

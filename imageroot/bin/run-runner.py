@@ -125,7 +125,6 @@ def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=Fal
         PODMAN,
         "run",
         "--rm",
-        "--init",
         "--replace",
         "--sdnotify=ignore",
         "--cgroups=no-conmon",
@@ -180,7 +179,7 @@ def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=Fal
         ])
     elif selinux:
         # The SELinux type made for containers that run buildah or podman. The
-        # default one forbids the mounts they need inside the container.
+        # default one forbids some of the mounts they need in the container.
         args.append("--security-opt=label=type:container_engine_t")
 
     args.append(runner_image(env))
