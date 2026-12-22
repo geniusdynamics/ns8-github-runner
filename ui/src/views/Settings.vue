@@ -21,24 +21,12 @@
       </cv-column>
     </cv-row>
 
-    <cv-row v-if="configured">
+    <cv-row>
       <cv-column>
-        <NsInlineNotification
-          :kind="statusNotificationKind"
-          :title="$t('settings.status_title')"
-          :description="statusDescription"
-          :showCloseButton="false"
-        />
-      </cv-column>
-    </cv-row>
-
-    <cv-row v-if="last_error">
-      <cv-column>
-        <NsInlineNotification
-          kind="error"
-          :title="$t('settings.last_error_title')"
-          :description="last_error"
-          :showCloseButton="false"
+        <RunnerStatusTile
+          ref="status"
+          :githubUrl="saved_github_url"
+          @update="onRunnerStatus"
         />
       </cv-column>
     </cv-row>
@@ -67,6 +55,15 @@
               :disabled="isFormDisabled"
               ref="github_url"
             />
+            <p v-if="target" class="field-link">
+              <a
+                :href="runnersLink"
+                class="bx--link"
+                target="_blank"
+                rel="noopener noreferrer"
+                >{{ $t("settings.open_runners_page") }}</a
+              >
+            </p>
 
             <div class="radio-group-wrapper mg-bottom-md">
               <label class="bx--label">{{ $t("settings.auth_mode") }}</label>
@@ -74,15 +71,15 @@
                 <cv-radio-button
                   v-model="auth_mode"
                   name="auth_mode"
-                  value="pat"
-                  :label="$t('settings.auth_mode_pat')"
+                  value="app"
+                  :label="$t('settings.auth_mode_app')"
                   :disabled="isFormDisabled"
                 />
                 <cv-radio-button
                   v-model="auth_mode"
                   name="auth_mode"
-                  value="app"
-                  :label="$t('settings.auth_mode_app')"
+                  value="pat"
+                  :label="$t('settings.auth_mode_pat')"
                   :disabled="isFormDisabled"
                 />
               </cv-radio-group>
@@ -92,6 +89,18 @@
             </div>
 
             <template v-if="auth_mode === 'pat'">
+              <p class="mg-bottom-sm">{{ patSteps }}</p>
+              <p class="field-link mg-bottom-md">
+                <a
+                  v-if="target"
+                  :href="newTokenLink"
+                  class="bx--link"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  >{{ $t("settings.create_token") }}</a
+                >
+                <span v-else>{{ $t("settings.enter_url_first") }}</span>
+              </p>
               <NsTextInput
                 :label="$t('settings.github_pat')"
                 type="password"
@@ -105,47 +114,84 @@
             </template>
 
             <template v-else>
-              <NsInlineNotification
-                kind="info"
-                :title="$t('settings.app_permission_title')"
-                :description="$t('settings.app_permission_description')"
-                :showCloseButton="false"
-              />
-              <NsTextInput
-                :label="$t('settings.github_app_id')"
-                placeholder="123456"
-                v-model.trim="github_app_id"
-                :invalid-message="error.github_app_id"
+              <GithubAppSetup
+                :githubUrl="github_url"
+                :savedUrl="saved_github_url"
+                :appId="saved_app_id"
+                :hasPrivateKey="has_private_key"
+                :slug="github_app_slug"
+                :installUrl="github_app_install_url"
+                :settingsUrl="github_app_settings_url"
+                :phase="runnerPhase"
                 :disabled="isFormDisabled"
-                ref="github_app_id"
+                @created="onAppCreated"
               />
-              <NsTextInput
-                :label="$t('settings.github_app_installation_id')"
-                placeholder="78901234"
-                v-model.trim="github_app_installation_id"
-                :invalid-message="error.github_app_installation_id"
-                :disabled="isFormDisabled"
-                ref="github_app_installation_id"
-              />
-              <div class="bx--form-item mg-bottom-md">
-                <cv-text-area
-                  :label="$t('settings.github_app_private_key')"
-                  v-model.trim="github_app_private_key"
-                  :placeholder="
-                    has_private_key
-                      ? $t('settings.private_key_saved_placeholder')
-                      : '-----BEGIN PRIVATE KEY-----'
-                  "
-                  :helper-text="privateKeyHelper"
-                  :disabled="isFormDisabled"
-                  :rows="6"
-                  class="monospace-textarea"
-                  ref="github_app_private_key"
-                />
-                <p v-if="error.github_app_private_key" class="invalid-text">
-                  {{ error.github_app_private_key }}
-                </p>
-              </div>
+              <cv-accordion class="maxwidth mg-bottom-lg">
+                <cv-accordion-item :open="manualAppOpen">
+                  <template slot="title">{{
+                    $t("settings.existing_app")
+                  }}</template>
+                  <template slot="content">
+                    <p class="mg-bottom-md">
+                      {{
+                        target && target.scope === "organization"
+                          ? $t("settings.app_permission_organization")
+                          : $t("settings.app_permission_repository")
+                      }}
+                    </p>
+                    <NsTextInput
+                      :label="$t('settings.github_app_id')"
+                      placeholder="123456"
+                      v-model.trim="github_app_id"
+                      :invalid-message="error.github_app_id"
+                      :disabled="isFormDisabled"
+                      ref="github_app_id"
+                    />
+                    <div class="bx--form-item mg-bottom-md">
+                      <cv-text-area
+                        :label="$t('settings.github_app_private_key')"
+                        v-model.trim="github_app_private_key"
+                        :placeholder="
+                          has_private_key
+                            ? $t('settings.private_key_saved_placeholder')
+                            : '-----BEGIN RSA PRIVATE KEY-----'
+                        "
+                        :helper-text="privateKeyHelper"
+                        :disabled="isFormDisabled"
+                        :rows="6"
+                        class="monospace-textarea"
+                        ref="github_app_private_key"
+                      />
+                      <p
+                        v-if="error.github_app_private_key"
+                        class="invalid-text"
+                      >
+                        {{ error.github_app_private_key }}
+                      </p>
+                      <p v-if="github_app_settings_url" class="field-link">
+                        <a
+                          :href="github_app_settings_url + '#private-key'"
+                          class="bx--link"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          >{{ $t("settings.new_private_key") }}</a
+                        >
+                      </p>
+                    </div>
+                    <NsTextInput
+                      :label="$t('settings.github_app_installation_id')"
+                      :placeholder="$t('settings.automatic')"
+                      v-model.trim="github_app_installation_id"
+                      :helper-text="
+                        $t('settings.github_app_installation_id_helper')
+                      "
+                      :invalid-message="error.github_app_installation_id"
+                      :disabled="isFormDisabled"
+                      ref="github_app_installation_id"
+                    />
+                  </template>
+                </cv-accordion-item>
+              </cv-accordion>
             </template>
 
             <NsTextInput
@@ -284,6 +330,47 @@
               :disabled="isFormDisabled"
               >{{ $t("settings.save") }}</NsButton
             >
+            <NsButton
+              v-if="configured"
+              kind="ghost"
+              type="button"
+              :loading="loading.checkConnection"
+              :disabled="isFormDisabled || loading.checkConnection"
+              @click="checkConnection"
+              >{{ $t("settings.check_connection") }}</NsButton
+            >
+            <div class="mg-top-md">
+              <NsInlineNotification
+                v-if="error.checkConnection"
+                kind="error"
+                :title="$t('settings.check_connection_failed')"
+                :description="error.checkConnection"
+                :showCloseButton="false"
+              />
+              <template v-else-if="connection">
+                <NsInlineNotification
+                  kind="success"
+                  :title="$t('settings.check_connection_ok')"
+                  :description="
+                    $t('settings.check_connection_runners', {
+                      online: connection.online_runners,
+                      total: connection.total_runners,
+                    })
+                  "
+                  :showCloseButton="false"
+                />
+                <NsInlineNotification
+                  v-for="warning in connection.warnings"
+                  :key="warning"
+                  kind="warning"
+                  :title="$t('connection_warning.' + warning)"
+                  :description="
+                    $t('connection_warning.' + warning + '_description')
+                  "
+                  :showCloseButton="false"
+                />
+              </template>
+            </div>
           </cv-form>
         </cv-tile>
       </cv-column>
@@ -360,10 +447,16 @@ import {
   IconService,
   PageTitleService,
 } from "@nethserver/ns8-ui-lib";
+import runnerTasks from "../mixins/runnerTasks";
+import RunnerStatusTile from "../components/RunnerStatusTile";
+import GithubAppSetup from "../components/GithubAppSetup";
+import { newTokenUrl, parseTarget, runnersUrl } from "../lib/github";
 
 export default {
   name: "Settings",
+  components: { RunnerStatusTile, GithubAppSetup },
   mixins: [
+    runnerTasks,
     TaskService,
     IconService,
     UtilService,
@@ -378,14 +471,18 @@ export default {
       q: { page: "settings" },
       urlCheckInterval: null,
       github_url: "",
-      scope: "",
-      auth_mode: "pat",
+      saved_github_url: "",
+      auth_mode: "app",
       github_pat: "",
       has_pat: false,
       github_app_id: "",
+      saved_app_id: "",
       github_app_installation_id: "",
       github_app_private_key: "",
       has_private_key: false,
+      github_app_slug: "",
+      github_app_install_url: "",
+      github_app_settings_url: "",
       runner_name: "",
       runner_labels: "self-hosted,linux,x64,ns8",
       runner_group_id: 1,
@@ -398,23 +495,23 @@ export default {
       build_cache_mb: 0,
       cache_size_mb: 0,
       configured: false,
-      service_active: false,
-      service_state: "",
-      last_error: "",
-      last_token_at: "",
-      last_runner_name: "",
+      runnerPhase: "",
+      connection: null,
       advancedOpen: false,
+      manualAppOpen: false,
       clearCacheModalVisible: false,
       validationErrorDetails: [],
       loading: {
         getConfiguration: false,
         configureModule: false,
         clearCache: false,
+        checkConnection: false,
       },
       error: {
         getConfiguration: "",
         configureModule: "",
         clearCache: "",
+        checkConnection: "",
         github_url: "",
         auth_mode: "",
         github_pat: "",
@@ -433,6 +530,24 @@ export default {
   },
   computed: {
     ...mapState(["instanceName", "core", "appName"]),
+    target() {
+      return parseTarget(this.github_url);
+    },
+    runnersLink() {
+      return runnersUrl(this.target);
+    },
+    newTokenLink() {
+      return newTokenUrl(this.target, this.instanceName);
+    },
+    patSteps() {
+      return this.target && this.target.scope === "organization"
+        ? this.$t("settings.pat_steps_organization", {
+            owner: this.target.owner,
+          })
+        : this.$t("settings.pat_steps_repository", {
+            repo: (this.target && this.target.repo) || "-",
+          });
+    },
     isFormDisabled() {
       return (
         this.loading.getConfiguration ||
@@ -440,50 +555,8 @@ export default {
         this.loading.clearCache
       );
     },
-    scopeLabel() {
-      if (this.scope === "repository") {
-        return this.$t("settings.scope_repository");
-      }
-      if (this.scope === "organization") {
-        return this.$t("settings.scope_organization");
-      }
-      return "-";
-    },
-    statusNotificationKind() {
-      if (this.last_error) {
-        return "error";
-      }
-      return this.service_active ? "success" : "warning";
-    },
-    statusDescription() {
-      if (!this.configured) {
-        return this.$t("settings.status_not_configured");
-      }
-      const state = this.service_active
-        ? this.$t("settings.status_active")
-        : this.$t("settings.status_inactive", {
-            state: this.service_state || "unknown",
-          });
-      let text = this.$t("settings.status_summary", {
-        url: this.github_url,
-        scope: this.scopeLabel,
-        state: state,
-      });
-      if (this.last_token_at) {
-        text +=
-          " " +
-          this.$t("settings.last_token_at", {
-            time: this.last_token_at,
-          });
-      }
-      return text;
-    },
     githubPatHelper() {
-      const permission = this.$t("settings.github_pat_helper");
-      if (this.has_pat) {
-        return permission + " " + this.$t("settings.secret_saved_helper");
-      }
-      return permission;
+      return this.has_pat ? this.$t("settings.secret_saved_helper") : "";
     },
     privateKeyHelper() {
       const base = this.$t("settings.github_app_private_key_helper");
@@ -543,11 +616,16 @@ export default {
     },
     getConfigurationCompleted(taskContext, taskResult) {
       const cfg = (taskResult && taskResult.output) || {};
-      this.github_url = cfg.github_url || "";
-      this.scope = cfg.scope || "";
-      this.auth_mode = cfg.auth_mode || "pat";
+      this.github_url = cfg.github_url || this.github_url;
+      this.saved_github_url = cfg.github_url || "";
+      // A new instance starts from the one-click GitHub App
+      this.auth_mode = cfg.configured ? cfg.auth_mode : "app";
       this.has_pat = Boolean(cfg.has_pat);
       this.github_app_id = cfg.github_app_id || "";
+      this.saved_app_id = this.github_app_id;
+      this.github_app_slug = cfg.github_app_slug || "";
+      this.github_app_install_url = cfg.github_app_install_url || "";
+      this.github_app_settings_url = cfg.github_app_settings_url || "";
       this.github_app_installation_id = cfg.github_app_installation_id || "";
       this.has_private_key = Boolean(cfg.has_private_key);
       this.runner_name = cfg.runner_name || "";
@@ -564,11 +642,6 @@ export default {
       this.build_cache_mb = cfg.build_cache_mb || 0;
       this.cache_size_mb = cfg.cache_size_mb || 0;
       this.configured = Boolean(cfg.configured);
-      this.service_active = Boolean(cfg.service_active);
-      this.service_state = cfg.service_state || "";
-      this.last_error = cfg.last_error || "";
-      this.last_token_at = cfg.last_token_at || "";
-      this.last_runner_name = cfg.last_runner_name || "";
       this.github_pat = "";
       this.github_app_private_key = "";
       this.loading.getConfiguration = false;
@@ -594,18 +667,14 @@ export default {
           if (ok) this.focusElement("github_app_id");
           ok = false;
         }
-        if (!this.github_app_installation_id.trim()) {
-          this.error.github_app_installation_id = this.$t(
-            "settings.github_app_installation_id_required"
-          );
-          if (ok) this.focusElement("github_app_installation_id");
-          ok = false;
-        }
         if (!this.has_private_key && !this.github_app_private_key.trim()) {
           this.error.github_app_private_key = this.$t(
             "settings.github_app_private_key_required"
           );
           ok = false;
+        }
+        if (!ok) {
+          this.manualAppOpen = true;
         }
       }
       const shm = Number(this.shm_size_mb);
@@ -728,7 +797,39 @@ export default {
       this.loading.configureModule = false;
       this.github_pat = "";
       this.github_app_private_key = "";
+      this.connection = null;
       this.getConfiguration();
+      this.$refs.status.poll();
+    },
+    onRunnerStatus(status) {
+      this.runnerPhase = status.phase;
+    },
+    onAppCreated() {
+      this.connection = null;
+      this.getConfiguration();
+      this.$refs.status.poll();
+    },
+    async checkConnection() {
+      this.loading.checkConnection = true;
+      this.error.checkConnection = "";
+      this.connection = null;
+      try {
+        const result = await this.runAction("check-connection");
+        // An App configured by hand gets its links here
+        if (result.app.slug) {
+          this.github_app_slug = result.app.slug;
+          this.github_app_install_url = result.app.install_url;
+          this.github_app_settings_url = result.app.settings_url;
+        }
+        if (result.ok) {
+          this.connection = result;
+        } else {
+          this.error.checkConnection = result.message;
+        }
+      } catch (e) {
+        this.error.checkConnection = e.message;
+      }
+      this.loading.checkConnection = false;
     },
     formatSize(mb) {
       const value = Number(mb) || 0;
@@ -803,6 +904,13 @@ export default {
 }
 .mg-bottom-lg {
   margin-bottom: $spacing-07;
+}
+.mg-top-md {
+  margin-top: $spacing-05;
+}
+.field-link {
+  margin-top: $spacing-03;
+  margin-bottom: $spacing-05;
 }
 .maxwidth {
   max-width: 42rem;

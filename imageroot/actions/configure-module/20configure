@@ -73,8 +73,8 @@ if errors:
 conf.write_private_envfile(conf.state_dir() / "passwords.env", result["secrets"])
 agent.mset_env(result["env"])
 
-# Recreate the empty 0600 ephemeral.env and clear transient status files so
-# the restarted service mints a fresh JIT configuration for the new settings.
+# Clear the last error so that the UI shows the outcome of the new settings.
+# The job history is kept.
 conf.prepare_state(truncate_ephemeral=True)
 
 info = result["info"]

@@ -1,0 +1,26 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "Prepare a GitHub App",
+    "$id": "http://nethserver.org/json-schema/task/input/github-runner/prepare-github-app",
+    "description": "Prepare the form that creates a GitHub App for this runner",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+        "github_url",
+        "redirect_url"
+    ],
+    "properties": {
+        "github_url": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "Repository or organization the runner serves"
+        },
+        "redirect_url": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Address of the callback page of this module in the cluster-admin UI"
+        }
+    }
+}

@@ -14,6 +14,7 @@ ${INSTALL_TOKEN}    install-token-1
 ${ENCODED_JIT}      TEST-ENCODED-JIT-CONFIG
 ${DEFAULT_LABELS}   self-hosted,linux,x64,ns8
 ${APP_KEY_FILE}     ${CURDIR}/fixtures/test_app_key.pem
+${CALLBACK_URL}     https://node.example.org/cluster-admin/apps/github-runner1/github-app-callback.html
 
 *** Keywords ***
 Run action
@@ -21,7 +22,8 @@ Run action
     ${output}  ${rc} =    Execute Command    api-cli run module/${module_id}/${action} --data '${data}'
     ...    return_rc=True
     Should Be Equal As Integers    ${rc}  0    ${action} failed: ${output}
-    ${result} =    Evaluate    json.loads($output)    modules=json
+    # Some actions have no output
+    ${result} =    Evaluate    json.loads($output.strip() or 'null')    modules=json
     RETURN    ${result}
 
 Action fails
@@ -83,7 +85,25 @@ Configuration has runner labels
 Stop test fixtures
     Run Keyword And Ignore Error    Execute Command    systemctl stop github-ci-mock
     Run Keyword And Ignore Error    Execute Command    systemctl reset-failed github-ci-mock
-    Run Keyword And Ignore Error    Execute Command    rm -f ${MOCK_STATE} ${MOCK_SCRIPT}
+    Run Keyword And Ignore Error    Execute Command    rm -f ${MOCK_STATE} ${MOCK_SCRIPT} /root/APP_KEY
+
+Runner status is
+    [Arguments]    ${phase}
+    ${status} =    Run action    get-runner-status
+    Should Be Equal    ${status}[phase]    ${phase}    ${status}
+    RETURN    ${status}
+
+Registered runners
+    ${output}  ${rc} =    Execute Command    curl -fsS -H 'Authorization: Bearer ${INSTALL_TOKEN}' ${MOCK_URL}/api/v3/orgs/my-org/actions/runners
+    ...    return_rc=True
+    Should Be Equal As Integers    ${rc}  0    ${output}
+    RETURN    ${output}
+
+Runner has completed jobs
+    [Arguments]    ${count}
+    ${status} =    Run action    get-runner-status
+    Should Be True    ${status}[jobs_total] >= ${count}    ${status}
+    RETURN    ${status}
 
 *** Test Cases ***
 Check if github-runner is installed correctly and starts unconfigured
@@ -115,6 +135,7 @@ Check if github-runner is installed correctly and starts unconfigured
     Should Be Equal    ${mode}    600
 
     Put File    ${CURDIR}/mock_github.py    ${MOCK_SCRIPT}
+    Put File    ${APP_KEY_FILE}    /root/APP_KEY
     Execute Command    systemd-run --unit=github-ci-mock python3 ${MOCK_SCRIPT} serve ${MOCK_PORT} ${MOCK_STATE} ${GOOD_PAT} ${INSTALL_TOKEN} ${ENCODED_JIT}
     Wait Until Keyword Succeeds    30x    1s    Mock GitHub is healthy
 
@@ -128,6 +149,14 @@ Check runner app image runs rootless with keep-id mapping
     Should Contain    ${output}    1000
     Should Contain    ${output}    Docker version
     Set Suite Variable    ${runner_image}    ${image}
+
+Check the job workspace is writable with the cache volumes mounted
+    # Podman creates a missing parent of a mount point owned by root: the runner
+    # then comes online and fails every job
+    ${output}  ${rc} =    Execute Command    runagent -m ${module_id} podman run --rm --entrypoint /bin/bash --userns=keep-id:uid=1000,gid=1000 --user=1000 --volume=runner-cache:/home/runner/_work/_tool:z ${runner_image} -c 'mkdir /home/runner/_work/_temp && touch /home/runner/_work/_tool/probe && rm /home/runner/_work/_tool/probe && sudo -n id -u'
+    ...    return_rc=True
+    Should Be Equal As Integers    ${rc}  0    ${output}
+    Should Be Equal    ${output}    0
 
 Check configuration validation
     ${missing_pat} =    Evaluate    shlex.quote(json.dumps({"github_url": "https://github.com/owner/repo", "auth_mode": "pat"}))    modules=json,shlex
@@ -281,6 +310,87 @@ Check cache usage and clear-cache action
     ${rc} =    Execute Command    runagent -m ${module_id} sh -c 'test ! -e "$(podman volume inspect -f "{{.Mountpoint}}" runner-cache)/blob"'
     ...    return_rc=True  return_stdout=False
     Should Be Equal As Integers    ${rc}  0
+
+Check the runner runs jobs one after the other
+    # The real app image with a scripted run.sh: everything but GitHub is real,
+    # including the resource limits, the volumes and the systemd unit
+    Put File    ${CURDIR}/fixtures/fake-run.sh    /tmp/fake-run/run.sh    mode=0755
+    ${output}  ${rc} =    Execute Command    printf 'FROM ${runner_image}\\nCOPY --chmod=0755 run.sh /home/runner/run.sh\\n' > /tmp/fake-run/Containerfile && chmod -R a+rX /tmp/fake-run && runagent -m ${module_id} podman build -q -t localhost/fake-runner:ci /tmp/fake-run
+    ...    return_rc=True
+    Should Be Equal As Integers    ${rc}  0    ${output}
+    ${rc} =    Execute Command    runagent -m ${module_id} python3 -c 'import agent; agent.set_env("GITHUB_RUNNER_APP_IMAGE", "localhost/fake-runner:ci")'
+    ...    return_rc=True  return_stdout=False
+    Should Be Equal As Integers    ${rc}  0
+    Run action    restart-runner
+    ${status} =    Wait Until Keyword Succeeds    60x    2s    Runner has completed jobs    2
+    Should Be Equal    ${status}[recent_jobs][0][name]    ci probe
+    Should Be Equal    ${status}[recent_jobs][0][result]    Succeeded
+    Should Be Equal As Integers    ${status}[jobs_failed]    0
+    Should Be Equal    ${status}[last_error]    ${EMPTY}
+    Should Be True    ${status}[service_active]
+    Log    Limits not applied on this node: ${status}[warnings]
+
+Check reading the status does not disturb a running job
+    # A private SELinux label on the cache volumes would lock the job out
+    Wait Until Keyword Succeeds    60x    1s    Runner status is    busy
+    Get config
+    ${output}  ${rc} =    Module state    podman exec github-runner touch /home/runner/_work/_tool/still-writable
+    Should Be Equal As Integers    ${rc}  0    ${output}
+
+Check a runner that cannot start is reported
+    Execute Command    runagent -m ${module_id} python3 -c 'import agent; agent.set_env("GITHUB_RUNNER_APP_IMAGE", "localhost/missing:ci")'
+    Run action    restart-runner
+    ${status} =    Wait Until Keyword Succeeds    60x    2s    Runner status is    error
+    Should Not Be Equal    ${status}[last_error]    ${EMPTY}
+    Should Not Be Equal    ${status}[next_retry_at]    ${EMPTY}
+    Should Be True    ${status}[service_active]
+    Execute Command    runagent -m ${module_id} python3 -c 'import agent; agent.set_env("GITHUB_RUNNER_APP_IMAGE", "localhost/fake-runner:ci")'
+
+Check the connection to GitHub is verified
+    ${result} =    Run action    check-connection
+    Should Be True    ${result}[ok]    ${result}
+    Should Be Empty    ${result}[error]
+
+Check a GitHub App is created and connected
+    ${person} =    Evaluate    shlex.quote(json.dumps({"github_url": "${MOCK_URL}/a-person", "redirect_url": "${CALLBACK_URL}"}))    modules=json,shlex
+    ${output} =    Action fails    prepare-github-app    ${person}
+    Should Contain    ${output}    personal_account
+
+    ${form} =    Run action    prepare-github-app    {"github_url":"${MOCK_URL}/my-org","redirect_url":"${CALLBACK_URL}"}
+    ${manifest} =    Evaluate    json.loads($form["manifest"])    modules=json
+    Should Be Equal    ${manifest}[default_permissions]    ${{ {"organization_self_hosted_runners": "write"} }}
+    Should Be Equal    ${manifest}[redirect_url]    ${CALLBACK_URL}
+
+    ${output} =    Action fails    complete-github-app    '{"code":"ci-code","state":"forged"}'
+    Should Contain    ${output}    invalid_state
+
+    ${links} =    Run action    complete-github-app    {"code":"ci-code","state":"${form}[state]"}
+    Should Be Equal    ${links}[slug]    ns8-runner-ci
+    ${config} =    Get config
+    Should Be Equal    ${config}[auth_mode]    app
+    Should Be Equal    ${config}[github_app_id]    654321
+    Should Be Equal    ${config}[github_url]    ${MOCK_URL}/my-org
+    Should Be True    ${config}[has_private_key]
+    ${mode}  ${rc} =    Module state    stat -c %a passwords.env
+    Should Be Equal    ${mode}    600
+    ${rc} =    Execute Command    runagent -m ${module_id} grep -q "PRIVATE KEY" environment
+    ...    return_rc=True  return_stdout=False
+    Should Not Be Equal As Integers    ${rc}  0    private key leaked into environment
+    # The installation is looked up, and the runner connects by itself
+    ${before} =    Run action    get-runner-status
+    Wait Until Keyword Succeeds    60x    2s    Runner has completed jobs    ${before}[jobs_total] + 1
+
+Check stopping removes the runner from GitHub
+    # The mock does not remove a runner after its job, as GitHub does: look for
+    # the one that is running a job when the service stops
+    ${status} =    Wait Until Keyword Succeeds    60x    1s    Runner status is    busy
+    ${listed} =    Registered runners
+    Should Contain    ${listed}    ${status}[runner_name]
+    ${output}  ${rc} =    Stop runner service
+    Should Be Equal As Integers    ${rc}  0    ${output}
+    Runner status is    stopped
+    ${listed} =    Registered runners
+    Should Not Contain    ${listed}    ${status}[runner_name]
 
 Check clone and restore hooks recreate 0600 ephemeral.env
     ${rc} =    Execute Command    runagent -m ${module_id} rm -f ephemeral.env

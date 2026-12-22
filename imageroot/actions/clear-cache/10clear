@@ -9,7 +9,7 @@
 # dangling images of this module user's rootless Podman storage.
 #
 # Volume contents are removed from inside the runner app image with the same
-# keep-id mapping used by github-runner.service. This handles files created by
+# keep-id mapping used by the runner. This handles files created by
 # CI jobs (and works where podman unshare find cannot remove mapped files).
 # The podman unshare path is kept as a fallback when the app image is missing.
 
@@ -49,7 +49,8 @@ def clear_with_container(vol):
         "podman", "run", "--rm", "--network=none",
         "--userns=keep-id:uid=1000,gid=1000",
         "--user=1000",
-        "--volume=%s:/data:Z" % vol,
+        # Shared label: a private one (:Z) would lock a running job out
+        "--volume=%s:/data:z" % vol,
         "--entrypoint", "/bin/sh",
         image,
         "-c", "find /data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +",

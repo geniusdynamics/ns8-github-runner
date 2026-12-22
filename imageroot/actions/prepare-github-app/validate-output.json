@@ -1,0 +1,27 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "GitHub App form",
+    "$id": "http://nethserver.org/json-schema/task/output/github-runner/prepare-github-app",
+    "description": "Form to post to GitHub from the browser",
+    "type": "object",
+    "required": [
+        "action_url",
+        "manifest",
+        "state",
+        "app_name"
+    ],
+    "properties": {
+        "action_url": {
+            "type": "string"
+        },
+        "manifest": {
+            "type": "string"
+        },
+        "state": {
+            "type": "string"
+        },
+        "app_name": {
+            "type": "string"
+        }
+    }
+}

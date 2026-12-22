@@ -4,62 +4,130 @@
 # Copyright (C) 2026 Genius Dynamics
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-"""Exec the ephemeral GitHub Actions runner container with this instance's limits.
+"""Supervisor of the ephemeral GitHub Actions runner.
 
-Called by systemd as:
-    run-runner.py RUNTIME_DIR STATE_DIR CIDFILE
+Main process of github-runner.service, called by systemd as:
 
-Uses os.execv so podman replaces this process as the unit's main process and
-receives NOTIFY_SOCKET directly (--sdnotify=conmon). The single-use JIT
-configuration is passed only through the 0600 file state/ephemeral.env,
-which ExecStartPre ensures exists before this process runs.
+    run-runner.py RUNTIME_DIR STATE_DIR
+
+It repeats one cycle: register a single-use runner on GitHub, run it in a
+container, follow its console, remove what is left. Each container takes one
+job. The console is the only place where the runner reports what it does:
+run.sh exits with code 0 also after a fatal error, so neither the exit code
+nor the systemd state tells whether the runner works.
+
+The outcome is written to state/runner-status.json, shown by the UI.
 """
 
+import collections
 import os
+import queue
+import re
+import signal
+import socket
+import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
-_HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(_HERE.parent / "pypkg"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pypkg"))
+import github_runner_api as api  # noqa: E402
 import github_runner_conf as conf  # noqa: E402
+
+PODMAN = "/usr/bin/podman"
+CONTAINER = "github-runner"
+
+# Seconds the runner gets to say "Listening for Jobs"
+START_TIMEOUT = 300
+# Seconds the runner gets to cancel its job when the service stops
+STOP_TIMEOUT = 60
+# Seconds the runner gets to exit by itself after its job
+EXIT_TIMEOUT = 30
+# Pause after a failure: doubles up to the maximum
+RETRY_MIN = 10
+RETRY_MAX = 300
+# Pause while the administrator still has to install the GitHub App
+RETRY_APP_INSTALL = 15
+# Ask GitHub whether it still sees the runner
+HEALTH_FIRST = 30
+HEALTH_INTERVAL = 600
+HEALTH_RECHECK = 60
+# Seconds after which a connected runner counts as a working one
+STABLE_AFTER = 120
+RECENT_JOBS = 10
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+LISTENING_RE = re.compile(r"(?:^|: )Listening for Jobs\s*$")
+JOB_START_RE = re.compile(r"^\S+ \S+: Running job: (.+)$")
+JOB_END_RE = re.compile(r"^\S+ \S+: Job (.+) completed with result: (\w+)\s*$")
+VERSION_RE = re.compile(r"^Current runner version: '([^']+)'")
+CONNECT_ERROR_RE = re.compile(r"Runner connect error: (.+?)\.? Retrying until reconnected")
+RECONNECTED_RE = re.compile(r"Runner reconnected\.")
+UPDATING_RE = re.compile(r"Runner update in progress|Runner listener exit because of updating")
+# Lines that never explain a failure
+NOISE_RE = re.compile(
+    r"^[\s\-|_\\/()'`,.]*$|GitHub Actions|Self-hosted runner|Connected to GitHub"
+    r"|^Current runner version|^Runner listener exit|^Exiting runner|^Ephemeral runner exited"
+    r"|^Restarting runner|Listening for Jobs|: Running job: | completed with result: "
+)
+
+
+def notify(message):
+    """Send a message to systemd (sd_notify); a no-op outside of a unit."""
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(message.encode("utf-8"), address)
+    except OSError:
+        pass
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def delegated_controllers(uid=None):
+    """Cgroup controllers this user may limit, or None when unknown."""
+    uid = os.getuid() if uid is None else uid
+    path = "/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service/cgroup.controllers" % (uid, uid)
+    try:
+        return set(Path(path).read_text(encoding="ascii").split())
+    except (OSError, ValueError):
+        return None
 
 
 def runner_image(env):
-    image = (
-        env.get("GITHUB_RUNNER_APP_IMAGE")
-        or env.get("GITHUB_RUNNER_IMAGE")
-        or ""
-    ).strip()
+    image = (env.get("GITHUB_RUNNER_APP_IMAGE") or env.get("GITHUB_RUNNER_IMAGE") or "").strip()
     if not image:
         raise RuntimeError(
-            "GITHUB_RUNNER_APP_IMAGE is not set; the module image environment "
-            "is incomplete"
+            "GITHUB_RUNNER_APP_IMAGE is not set; the module image environment is incomplete"
         )
     return image
 
 
-def build_podman_args(env, runtime_dir, state_dir, cidfile=None):
-    state_dir = Path(state_dir)
-    runtime_dir = str(runtime_dir)
-    ephemeral = state_dir / "ephemeral.env"
+def build_podman_args(env, runtime_dir, state_dir, controllers=None):
+    """Return (podman command, warning codes) for one runner container."""
+    ephemeral = Path(state_dir) / "ephemeral.env"
     if not ephemeral.is_file():
-        raise RuntimeError(
-            "Missing %s; the systemd ExecStartPre step must create it before podman runs"
-            % ephemeral
-        )
-    if cidfile is None:
-        cidfile = os.path.join(runtime_dir, "github-runner.ctr-id")
+        raise RuntimeError("Missing %s: the runner has not been registered" % ephemeral)
+    warnings = []
 
     args = [
-        "/usr/bin/podman",
+        PODMAN,
         "run",
-        "--cidfile=%s" % cidfile,
-        "--cgroups=no-conmon",
         "--rm",
         "--init",
-        "--sdnotify=conmon",
         "--replace",
-        "--name=github-runner",
+        "--sdnotify=ignore",
+        "--cgroups=no-conmon",
+        # The supervisor already copies the console to the journal
+        "--log-driver=none",
+        "--name=%s" % CONTAINER,
         # Map the container's runner user (UID 1000) to the module user so
         # named volumes and (when enabled) the rootless podman.sock are owned
         # by the process without root.
@@ -68,16 +136,26 @@ def build_podman_args(env, runtime_dir, state_dir, cidfile=None):
         "--env-file=%s" % ephemeral,
         "--env=RUNNER_TOOL_CACHE=/home/runner/_work/_tool",
         "--env=CACHE_MAX_GB=%s" % (env.get("CACHE_MAX_GB") or conf.DEFAULT_CACHE_MAX_GB),
-        "--volume=runner-cache:/home/runner/_work/_tool:Z",
-        "--volume=runner-buildcache:/home/runner/.buildx-cache:Z",
+        # Shared label (:z): get-configuration and clear-cache mount the same
+        # volumes, and a private label (:Z) would take them away from a
+        # running job on SELinux nodes.
+        "--volume=runner-cache:/home/runner/_work/_tool:z",
+        "--volume=runner-buildcache:/home/runner/.buildx-cache:z",
     ]
 
-    memory = str(env.get("JOB_MEMORY_LIMIT") or "").strip()
-    if memory:
-        args.append("--memory=%s" % memory)
-    cpu = str(env.get("JOB_CPU_LIMIT") or "").strip()
-    if cpu:
-        args.append("--cpus=%s" % cpu)
+    # Podman refuses to start a container with a limit that systemd has not
+    # delegated to the module user: run without the limit and tell it.
+    for option, key, controller in (
+        ("--memory", "JOB_MEMORY_LIMIT", "memory"),
+        ("--cpus", "JOB_CPU_LIMIT", "cpu"),
+    ):
+        value = str(env.get(key) or "").strip()
+        if not value:
+            continue
+        if controllers is not None and controller not in controllers:
+            warnings.append("%s_limit_unavailable" % controller)
+            continue
+        args.append("%s=%s" % (option, value))
     try:
         shm = int(env.get("SHM_SIZE_MB") or conf.DEFAULT_SHM_SIZE_MB)
     except (TypeError, ValueError):
@@ -95,22 +173,370 @@ def build_podman_args(env, runtime_dir, state_dir, cidfile=None):
         ])
 
     args.append(runner_image(env))
-    return args
+    return args, warnings
+
+
+class Status:
+    """state/runner-status.json: what the runner is doing right now."""
+
+    def __init__(self, state_dir):
+        self.path = Path(state_dir) / conf.RUNNER_STATUS_FILE
+        old = conf.read_json(self.path)
+        jobs = old.get("recent_jobs")
+        self.data = {
+            "phase": "starting",
+            "since": conf.utc_now(),
+            "message": "",
+            "runner_name": "",
+            "runner_version": str(old.get("runner_version") or ""),
+            "registration": old.get("registration"),
+            "job": None,
+            "recent_jobs": jobs[:RECENT_JOBS] if isinstance(jobs, list) else [],
+            "jobs_total": int(old.get("jobs_total") or 0),
+            "jobs_failed": int(old.get("jobs_failed") or 0),
+            "failures": 0,
+            "next_retry_at": "",
+            "github_status": "unknown",
+            "github_checked_at": "",
+            "warnings": [],
+        }
+
+    def __getitem__(self, key):
+        return self.data[key]
+
+    def update(self, **changes):
+        if "phase" in changes and changes["phase"] != self.data["phase"]:
+            changes.setdefault("since", conf.utc_now())
+        if all(self.data.get(k) == v for k, v in changes.items()) and self.path.exists():
+            return
+        self.data.update(changes)
+        try:
+            conf.write_private_json(self.path, self.data)
+        except OSError as exc:
+            log("WARNING: cannot write %s: %s" % (self.path, exc))
+        text = self.data["phase"]
+        if self.data["job"]:
+            text += ": " + self.data["job"]["name"]
+        elif self.data["message"]:
+            text += ": " + self.data["message"]
+        notify("STATUS=" + text.replace("\n", " ")[:200])
+
+    def job_finished(self, result):
+        job = dict(self.data["job"] or {"name": "", "started_at": ""})
+        job.update(result=result, finished_at=conf.utc_now())
+        self.update(
+            job=None,
+            recent_jobs=[job] + self.data["recent_jobs"][: RECENT_JOBS - 1],
+            jobs_total=self.data["jobs_total"] + 1,
+            jobs_failed=self.data["jobs_failed"] + (0 if result == "Succeeded" else 1),
+        )
+
+
+class Cycle:
+    """What one container has reported on its console."""
+
+    def __init__(self):
+        self.listened = False
+        self.listened_at = 0.0
+        self.job_started = False
+        self.job_ended = False
+        self.job_ended_at = 0.0
+        self.recycled = ""
+        self.tail = collections.deque(maxlen=4)
+
+
+class Supervisor:
+    def __init__(self, runtime_dir, state_dir):
+        self.runtime_dir = str(runtime_dir)
+        self.state_dir = Path(state_dir)
+        self.status = Status(state_dir)
+        self.stopping = threading.Event()
+        self.stopper = None
+        self.failures = 0
+
+    # -- signals and pauses
+
+    def request_stop(self, _signum=None, _frame=None):
+        self.stopping.set()
+        self.stop_container()
+
+    def stop_container(self):
+        """Ask the container to stop, without waiting for it."""
+        if self.stopper is not None and self.stopper.poll() is None:
+            return
+        self.stopper = subprocess.Popen(
+            [PODMAN, "stop", "--ignore", "-t", str(STOP_TIMEOUT), CONTAINER],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def pause(self, seconds):
+        until = time.monotonic() + seconds
+        while not self.stopping.is_set():
+            left = until - time.monotonic()
+            if left <= 0:
+                return
+            notify("WATCHDOG=1")
+            self.stopping.wait(min(left, 30))
+
+    # -- errors
+
+    def record_error(self, message):
+        try:
+            conf.write_private_text(self.state_dir / "last-error", message.rstrip("\n") + "\n")
+        except OSError:
+            pass
+
+    def clear_error(self):
+        try:
+            (self.state_dir / "last-error").unlink()
+        except OSError:
+            pass
+
+    def fail(self, message, code=""):
+        """Record a failure and wait before the next cycle."""
+        self.failures += 1
+        waiting_app = code == "app_not_installed"
+        if waiting_app:
+            delay = RETRY_APP_INSTALL
+        else:
+            delay = min(RETRY_MAX, RETRY_MIN * 2 ** min(self.failures - 1, 10))
+            self.record_error(message)
+        log("%s Next attempt in %d seconds." % (message, delay))
+        self.status.update(
+            phase="waiting_app" if waiting_app else "error",
+            message=message,
+            job=None,
+            failures=self.failures,
+            next_retry_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + delay)),
+        )
+        self.pause(delay)
+
+    # -- registration on GitHub
+
+    def remove_leftover(self):
+        """Remove the runner of a previous service run that was killed."""
+        left = self.status["registration"]
+        if not isinstance(left, dict):
+            return
+        try:
+            session, env = api.open_session(self.state_dir)
+            if (
+                left.get("module_id") == env.get("MODULE_ID")
+                and left.get("github_url") == session.info["url"]
+                and left.get("runner_id")
+            ):
+                session.delete_runner(left["runner_id"])
+        except api.GitHubError as exc:
+            log("Cannot remove the previous runner from GitHub: %s" % exc)
+        self.status.update(registration=None)
+
+    def unregister(self, session, runner_id):
+        """Remove a runner that has not taken a job, or it stays listed offline."""
+        if runner_id:
+            try:
+                session.delete_runner(runner_id)
+            except api.GitHubError as exc:
+                log("Cannot remove runner %s from GitHub: %s" % (runner_id, exc))
+                return
+        self.status.update(registration=None)
+
+    # -- one container
+
+    def read_line(self, line, cycle):
+        """Follow the runner console."""
+        started = JOB_START_RE.match(line)
+        ended = JOB_END_RE.match(line)
+        version = VERSION_RE.match(line)
+        lost = CONNECT_ERROR_RE.search(line)
+        if started:
+            cycle.job_started = True
+            self.status.update(
+                phase="busy",
+                message="",
+                job={"name": started.group(1)[:200], "started_at": conf.utc_now()},
+            )
+        elif ended:
+            cycle.job_ended = True
+            cycle.job_ended_at = time.monotonic()
+            self.status.job_finished(ended.group(2))
+            # GitHub has already dropped this single-use runner
+            self.status.update(phase="connecting", registration=None)
+        elif LISTENING_RE.search(line):
+            cycle.listened = True
+            cycle.listened_at = time.monotonic()
+            self.clear_error()
+            # The single-use configuration has been consumed
+            conf.ensure_ephemeral(self.state_dir, truncate=True)
+            self.status.update(
+                phase="idle", message="", failures=0, next_retry_at="", github_status="online",
+                github_checked_at=conf.utc_now(),
+            )
+        elif version:
+            self.status.update(runner_version=version.group(1))
+        elif lost:
+            self.status.update(phase="reconnecting", message=lost.group(1)[:300])
+        elif RECONNECTED_RE.search(line):
+            busy = self.status["job"] is not None
+            self.status.update(phase="busy" if busy else "idle", message="")
+        elif UPDATING_RE.search(line):
+            self.status.update(phase="updating", message="")
+        if line.strip() and not NOISE_RE.search(line):
+            cycle.tail.append(line.strip()[:300])
+
+    def check_health(self, session, runner_id):
+        """Ask GitHub for the runner state; unknown when it cannot answer."""
+        try:
+            state = session.runner_state(runner_id)
+        except api.GitHubError as exc:
+            log("Cannot read the runner state from GitHub: %s" % exc)
+            return "unknown"
+        self.status.update(github_status=state, github_checked_at=conf.utc_now())
+        return state
+
+    def run_container(self, args, session, runner_id):
+        cycle = Cycle()
+        lines = queue.Queue()
+        child_env = {k: v for k, v in os.environ.items() if k != "NOTIFY_SOCKET"}
+        proc = subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=child_env,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+        )
+
+        def pump():
+            for raw in proc.stdout:
+                lines.put(raw)
+            lines.put(None)
+
+        threading.Thread(target=pump, daemon=True).start()
+        deadline = time.monotonic() + START_TIMEOUT
+        next_check = None
+        missed = 0
+        while True:
+            notify("WATCHDOG=1")
+            try:
+                raw = lines.get(timeout=2)
+            except queue.Empty:
+                raw = ""
+            if raw is None:
+                break
+            if raw:
+                line = ANSI_RE.sub("", raw).rstrip()
+                log(line)
+                self.read_line(line, cycle)
+                continue
+
+            now = time.monotonic()
+            if self.stopping.is_set() or cycle.recycled:
+                # Covers a stop that came before the container was created
+                self.stop_container()
+            elif cycle.job_ended:
+                if now > cycle.job_ended_at + EXIT_TIMEOUT:
+                    self.stop_container()
+            elif not cycle.listened:
+                if now > deadline:
+                    cycle.recycled = "The runner did not connect to GitHub in %d seconds." % START_TIMEOUT
+            elif next_check is None:
+                next_check = now + HEALTH_FIRST
+            elif now >= next_check and runner_id:
+                state = self.check_health(session, runner_id)
+                missed = missed + 1 if state in ("offline", "missing") else 0
+                next_check = time.monotonic() + (HEALTH_RECHECK if missed else HEALTH_INTERVAL)
+                if missed >= 2 and self.status["phase"] in ("idle", "reconnecting"):
+                    cycle.recycled = "GitHub lists the runner as %s: starting a new one." % state
+        proc.stdout.close()
+        return cycle, proc.wait()
+
+    def failure_message(self, cycle, code):
+        if cycle.recycled:
+            message = cycle.recycled
+        elif code == 7:
+            message = (
+                "GitHub no longer accepts this version of the runner. Update the module."
+            )
+        elif code == 137:
+            message = "The runner container was killed: the memory limit may be too low."
+        elif cycle.listened:
+            message = "The runner stopped before it took a job."
+        else:
+            message = "The runner did not start."
+        if cycle.tail:
+            message += " Last output: " + " / ".join(cycle.tail)
+        return message
+
+    def run_cycle(self):
+        self.status.update(phase="connecting", message="", job=None, github_status="unknown")
+        try:
+            session, record = api.mint_jit_config(self.state_dir)
+        except api.GitHubError as exc:
+            self.fail(str(exc), exc.code)
+            return
+        runner_id = record["runner_id"]
+        self.status.update(
+            runner_name=record["last_runner_name"],
+            registration={k: record[k] for k in ("runner_id", "github_url", "module_id")},
+        )
+        log("Registered runner %s for %s" % (record["last_runner_name"], session.info["url"]))
+
+        cycle, code, error = Cycle(), 0, ""
+        try:
+            env = dict(os.environ)
+            env.update(conf.load_environment(self.state_dir))
+            args, warnings = build_podman_args(
+                env, self.runtime_dir, self.state_dir, delegated_controllers()
+            )
+            self.status.update(warnings=warnings)
+            for warning in warnings:
+                log("WARNING: %s: this node does not delegate the cgroup controller" % warning)
+            if not self.stopping.is_set():
+                cycle, code = self.run_container(args, session, runner_id)
+        except (OSError, RuntimeError) as exc:
+            error = "Cannot run the runner container: %s" % exc
+
+        if cycle.job_started and not cycle.job_ended:
+            self.status.job_finished("Interrupted")
+        if not cycle.job_ended:
+            self.unregister(session, runner_id)
+        # A runner that connects and dies at once is still a failure
+        if cycle.job_ended or (
+            cycle.listened and time.monotonic() - cycle.listened_at > STABLE_AFTER
+        ):
+            self.failures = 0
+        if self.stopping.is_set() or cycle.job_ended:
+            return
+        self.fail(error or self.failure_message(cycle, code))
+
+    def run(self):
+        notify("READY=1")
+        self.status.update(phase="starting")
+        self.remove_leftover()
+        while not self.stopping.is_set():
+            try:
+                self.run_cycle()
+            except Exception as exc:  # noqa: BLE001 - the runner must come back
+                self.fail("Unexpected error: %s: %s" % (type(exc).__name__, exc))
+        notify("STOPPING=1")
+        if self.stopper is not None:
+            self.stopper.wait()
+        self.status.update(phase="stopped", message="", job=None, next_retry_at="")
 
 
 def main(argv):
-    runtime_dir = argv[1] if len(argv) > 1 else os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.geteuid())
-    state_dir = argv[2] if len(argv) > 2 else str(conf.state_dir())
-    cidfile = argv[3] if len(argv) > 3 else None
-    env = dict(os.environ)
-    env.update(conf.load_environment(state_dir))
-    try:
-        args = build_podman_args(env, runtime_dir, state_dir, cidfile)
-    except RuntimeError as exc:
-        print("ERROR: %s" % exc, file=sys.stderr)
-        return 1
-    os.execv(args[0], args)
-    return 127
+    runtime_dir = argv[1] if len(argv) > 1 else os.environ.get(
+        "XDG_RUNTIME_DIR", "/run/user/%d" % os.geteuid()
+    )
+    supervisor = Supervisor(runtime_dir, argv[2] if len(argv) > 2 else conf.state_dir())
+    signal.signal(signal.SIGTERM, supervisor.request_stop)
+    signal.signal(signal.SIGINT, supervisor.request_stop)
+    supervisor.run()
+    return 0
 
 
 if __name__ == "__main__":

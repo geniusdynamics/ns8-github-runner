@@ -1,0 +1,23 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "Created GitHub App",
+    "$id": "http://nethserver.org/json-schema/task/output/github-runner/complete-github-app",
+    "description": "Links of the App",
+    "type": "object",
+    "required": [
+        "slug",
+        "install_url",
+        "settings_url"
+    ],
+    "properties": {
+        "slug": {
+            "type": "string"
+        },
+        "install_url": {
+            "type": "string"
+        },
+        "settings_url": {
+            "type": "string"
+        }
+    }
+}

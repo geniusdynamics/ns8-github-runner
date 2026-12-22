@@ -1,0 +1,32 @@
+#!/bin/bash
+
+#
+# Copyright (C) 2026 Genius Dynamics
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+# Enable and (re)start the runner of a configured instance. Used by every
+# action that leaves the instance ready to run; it does nothing when the
+# instance has no GitHub credentials yet.
+
+set -e
+exec 1>&2
+umask 077
+
+cd "${AGENT_STATE_DIR:-.}"
+touch ephemeral.env passwords.env
+chmod 600 ephemeral.env passwords.env
+
+systemctl --user daemon-reload
+
+if ! grep -qE '^(GITHUB_PAT|GITHUB_APP_PRIVATE_KEY_B64)=.+' passwords.env; then
+    echo "No GitHub credentials: the runner is not started"
+    exit 0
+fi
+
+systemctl --user enable --now podman.socket
+systemctl --user enable github-runner.service
+systemctl --user reset-failed github-runner.service >/dev/null 2>&1 || true
+# --no-block: stopping a runner lets it cancel its job first, and that must
+# not hold the action. A GitHub problem shows up in the runner status.
+systemctl --user --no-block restart github-runner.service

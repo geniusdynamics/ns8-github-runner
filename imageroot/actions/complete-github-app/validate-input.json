@@ -1,0 +1,26 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "Complete a GitHub App",
+    "$id": "http://nethserver.org/json-schema/task/input/github-runner/complete-github-app",
+    "description": "Save the credentials of the App just created on GitHub",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+        "code",
+        "state"
+    ],
+    "properties": {
+        "code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "One-time code returned by GitHub"
+        },
+        "state": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "State value returned by GitHub"
+        }
+    }
+}

@@ -30,14 +30,9 @@
         />
       </cv-column>
     </cv-row>
-    <cv-row v-if="config.last_error">
+    <cv-row>
       <cv-column>
-        <NsInlineNotification
-          kind="error"
-          :title="$t('status.last_error')"
-          :description="config.last_error"
-          :showCloseButton="false"
-        />
+        <RunnerStatusTile :githubUrl="config.github_url" @update="onRunner" />
       </cv-column>
     </cv-row>
 
@@ -62,15 +57,15 @@
       <cv-column :md="4" :max="4">
         <NsInfoCard
           light
-          :title="$t('status.service')"
-          :description="config.service_state || '-'"
+          :title="$t('status.jobs')"
+          :description="String(runner.jobs_total)"
           :icon="Cube32"
           :loading="loading.getConfiguration"
           class="full-height"
         >
           <template slot="content">
             <p class="muted break-word">
-              {{ config.runner_labels || "-" }}
+              {{ $t("status.jobs_failed", { count: runner.jobs_failed }) }}
             </p>
           </template>
         </NsInfoCard>
@@ -143,7 +138,23 @@
                   <strong>{{ $t("status.last_token") }}</strong>
                 </cv-structured-list-data>
                 <cv-structured-list-data class="break-word">
-                  {{ config.last_token_at || "-" }}
+                  {{ formatTime(config.last_token_at) || "-" }}
+                </cv-structured-list-data>
+              </cv-structured-list-item>
+              <cv-structured-list-item>
+                <cv-structured-list-data>
+                  <strong>{{ $t("status.labels") }}</strong>
+                </cv-structured-list-data>
+                <cv-structured-list-data class="break-word">
+                  {{ config.runner_labels || "-" }}
+                </cv-structured-list-data>
+              </cv-structured-list-item>
+              <cv-structured-list-item>
+                <cv-structured-list-data>
+                  <strong>{{ $t("status.version") }}</strong>
+                </cv-structured-list-data>
+                <cv-structured-list-data class="break-word">
+                  {{ runner.runner_version || "-" }}
                 </cv-structured-list-data>
               </cv-structured-list-item>
               <cv-structured-list-item>
@@ -168,6 +179,60 @@
             :showCloseButton="false"
             class="mg-top-md"
           />
+        </cv-tile>
+      </cv-column>
+    </cv-row>
+
+    <cv-row>
+      <cv-column class="page-subtitle">
+        <h4>{{ $t("status.recent_jobs") }}</h4>
+      </cv-column>
+    </cv-row>
+    <cv-row>
+      <cv-column>
+        <cv-tile :light="true">
+          <NsEmptyState
+            v-if="!runner.recent_jobs.length"
+            :title="$t('status.no_jobs')"
+          />
+          <cv-structured-list v-else>
+            <template slot="headings">
+              <cv-structured-list-heading>{{
+                $t("status.job")
+              }}</cv-structured-list-heading>
+              <cv-structured-list-heading>{{
+                $t("status.result")
+              }}</cv-structured-list-heading>
+              <cv-structured-list-heading>{{
+                $t("status.started")
+              }}</cv-structured-list-heading>
+              <cv-structured-list-heading>{{
+                $t("status.finished")
+              }}</cv-structured-list-heading>
+            </template>
+            <template slot="items">
+              <cv-structured-list-item
+                v-for="job in runner.recent_jobs"
+                :key="job.started_at + job.name"
+              >
+                <cv-structured-list-data class="break-word">{{
+                  job.name
+                }}</cv-structured-list-data>
+                <cv-structured-list-data>
+                  <NsTag
+                    :kind="job.result === 'Succeeded' ? 'green' : 'red'"
+                    :label="job.result"
+                  />
+                </cv-structured-list-data>
+                <cv-structured-list-data>{{
+                  formatTime(job.started_at)
+                }}</cv-structured-list-data>
+                <cv-structured-list-data>{{
+                  formatTime(job.finished_at)
+                }}</cv-structured-list-data>
+              </cv-structured-list-item>
+            </template>
+          </cv-structured-list>
         </cv-tile>
       </cv-column>
     </cv-row>
@@ -317,9 +382,11 @@ import {
   UtilService,
   PageTitleService,
 } from "@nethserver/ns8-ui-lib";
+import RunnerStatusTile from "../components/RunnerStatusTile";
 
 export default {
   name: "Status",
+  components: { RunnerStatusTile },
   mixins: [
     TaskService,
     QueryParamService,
@@ -347,10 +414,14 @@ export default {
         build_cache_mb: 0,
         cache_size_mb: 0,
         configured: false,
-        service_state: "",
-        last_error: "",
         last_token_at: "",
         last_runner_name: "",
+      },
+      runner: {
+        runner_version: "",
+        recent_jobs: [],
+        jobs_total: 0,
+        jobs_failed: 0,
       },
       status: {
         services: [],
@@ -368,7 +439,7 @@ export default {
     };
   },
   computed: {
-    ...mapState(["instanceName", "appName"]),
+    ...mapState(["instanceName", "core", "appName"]),
     scopeLabel() {
       if (this.config.scope === "repository") {
         return this.$t("settings.scope_repository");
@@ -400,6 +471,13 @@ export default {
     next();
   },
   methods: {
+    onRunner(status) {
+      this.runner = status;
+    },
+    formatTime(value) {
+      const date = value && new Date(value);
+      return date && !isNaN(date) ? date.toLocaleString() : "";
+    },
     formatSize(mb) {
       const value = Number(mb) || 0;
       if (value >= 1024) {

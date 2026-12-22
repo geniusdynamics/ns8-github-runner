@@ -6,8 +6,8 @@
 #
 
 # state/ephemeral.env is excluded from backups (transient single-use JIT
-# token). Recreate it empty with mode 0600 after restore, before the unit
-# starts, so podman --env-file never fails; ExecStartPre fills it.
+# token). Recreate it empty with mode 0600 after restore; the supervisor
+# fills it before each container start.
 
 import json
 import sys
@@ -15,4 +15,4 @@ import sys
 import github_runner_conf as conf
 
 _ = json.load(sys.stdin)
-conf.prepare_state()
+conf.prepare_state(new_identity=True)

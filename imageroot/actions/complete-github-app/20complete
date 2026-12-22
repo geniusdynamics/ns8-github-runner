@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+
+#
+# Copyright (C) 2026 Genius Dynamics
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+# Second step of the one-click GitHub App: exchange the code that GitHub gave
+# to the browser for the App ID and private key, and save them as the
+# credentials of this instance. The key goes from GitHub straight to
+# state/passwords.env (0600).
+
+import json
+import sys
+
+import agent
+import github_runner_api as api
+import github_runner_conf as conf
+
+
+def refuse(exc):
+    print(agent.SD_ERR + str(exc), file=sys.stderr)
+    agent.set_status("validation-failed")
+    json.dump([{"field": "code", "parameter": "code", "value": "", "error": exc.code}], fp=sys.stdout)
+    sys.exit(2)
+
+
+request = json.load(sys.stdin)
+base = conf.state_dir()
+setup_path = base / conf.APP_SETUP_FILE
+try:
+    info = api.verify_app_setup(conf.read_json(setup_path), request["state"])
+    # GitHub shows the private key only once: from here on, save it
+    app = api.convert_app_code(info, request["code"])
+except api.GitHubError as exc:
+    refuse(exc)
+
+result = conf.build_config(
+    {
+        "github_url": info["url"],
+        "auth_mode": "app",
+        "github_app_id": str(app["id"]),
+        "github_app_installation_id": "",
+        "github_app_private_key": app["pem"],
+    },
+    conf.load_environment(),
+    conf.load_secrets(),
+)
+# Every field above is valid, so an error can only come from a saved setting
+if any(e["field"].startswith(("github_", "auth_")) for e in result["errors"]):
+    print(agent.SD_ERR + json.dumps(result["errors"]), file=sys.stderr)
+    sys.exit(1)
+
+links = api.app_links(info, app)
+result["env"].update({
+    "GITHUB_APP_SLUG": links["slug"],
+    "GITHUB_APP_INSTALL_URL": links["install_url"],
+    "GITHUB_APP_SETTINGS_URL": links["settings_url"],
+})
+conf.write_private_envfile(base / "passwords.env", result["secrets"])
+agent.mset_env(result["env"])
+setup_path.unlink(missing_ok=True)
+conf.prepare_state()
+print("GitHub App %s created for %s" % (links["slug"], info["url"]), file=sys.stderr)
+json.dump(links, fp=sys.stdout)

@@ -1,0 +1,138 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "Runner status",
+    "$id": "http://nethserver.org/json-schema/task/output/github-runner/get-runner-status",
+    "description": "What the runner is doing now, and its last jobs",
+    "type": "object",
+    "required": [
+        "phase",
+        "configured",
+        "service_active",
+        "service_state",
+        "since",
+        "message",
+        "last_error",
+        "next_retry_at",
+        "runner_name",
+        "runner_version",
+        "github_status",
+        "github_checked_at",
+        "job",
+        "recent_jobs",
+        "jobs_total",
+        "jobs_failed",
+        "warnings"
+    ],
+    "properties": {
+        "phase": {
+            "type": "string",
+            "enum": [
+                "not_configured",
+                "starting",
+                "connecting",
+                "waiting_app",
+                "idle",
+                "busy",
+                "updating",
+                "reconnecting",
+                "error",
+                "stopped"
+            ]
+        },
+        "configured": {
+            "type": "boolean"
+        },
+        "service_active": {
+            "type": "boolean"
+        },
+        "service_state": {
+            "type": "string"
+        },
+        "since": {
+            "type": "string"
+        },
+        "message": {
+            "type": "string"
+        },
+        "last_error": {
+            "type": "string"
+        },
+        "next_retry_at": {
+            "type": "string"
+        },
+        "runner_name": {
+            "type": "string"
+        },
+        "runner_version": {
+            "type": "string"
+        },
+        "github_status": {
+            "type": "string",
+            "enum": [
+                "online",
+                "offline",
+                "missing",
+                "unknown"
+            ]
+        },
+        "github_checked_at": {
+            "type": "string"
+        },
+        "job": {
+            "anyOf": [
+                {
+                    "type": "null"
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string"
+                        },
+                        "started_at": {
+                            "type": "string"
+                        },
+                        "finished_at": {
+                            "type": "string"
+                        },
+                        "result": {
+                            "type": "string"
+                        }
+                    }
+                }
+            ]
+        },
+        "recent_jobs": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string"
+                    },
+                    "started_at": {
+                        "type": "string"
+                    },
+                    "finished_at": {
+                        "type": "string"
+                    },
+                    "result": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
+        "jobs_total": {
+            "type": "integer"
+        },
+        "jobs_failed": {
+            "type": "integer"
+        },
+        "warnings": {
+            "type": "array",
+            "items": {
+                "type": "string"
+            }
+        }
+    }
+}

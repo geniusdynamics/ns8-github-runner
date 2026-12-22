@@ -9,5 +9,8 @@ set -e
 exec 1>&2
 
 systemctl --user disable github-runner.service >/dev/null 2>&1 || true
+# The supervisor removes the runner registration from GitHub while it stops
 systemctl --user stop github-runner.service >/dev/null 2>&1 || true
-rm -f ephemeral.env last-error jit-status.json
+# The image builder outlives the jobs that use it
+podman rm -f --ignore buildx_buildkit_ns8-builder0 >/dev/null 2>&1 || true
+rm -f ephemeral.env last-error jit-status.json runner-status.json github-app-setup.json

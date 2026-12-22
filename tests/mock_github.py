@@ -7,9 +7,11 @@
 # Minimal GitHub REST API mock for the QEMU integration test:
 #   mock_github.py serve PORT STATE_FILE PAT INSTALL_TOKEN ENCODED_JIT
 #
-# Implements the GitHub App installation-token exchange and the repository /
-# organization JIT runner endpoints. Requests and payloads are stored in
-# STATE_FILE so the Robot test can assert what fetch-jit-token.py sent.
+# Implements the GitHub App endpoints (installation lookup, token exchange,
+# manifest conversion) and the runner endpoints of repositories and
+# organizations. Requests and payloads are stored in STATE_FILE so the Robot
+# test can assert what the module sent. The private key returned for a new App
+# is read from the file APP_KEY, next to STATE_FILE.
 
 import json
 import os
@@ -39,6 +41,12 @@ def save_state(path, state):
 def serve(port, state_path, pat, install_token, encoded_jit):
     state = load_state(state_path)
     lock = LOCK
+    runners = {}
+    app = {
+        "id": 654321,
+        "slug": "ns8-runner-ci",
+        "owner": {"login": "my-org", "type": "Organization"},
+    }
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -57,7 +65,29 @@ def serve(port, state_path, pat, install_token, encoded_jit):
             if path == "/health":
                 self._send(200, {"ok": True, "requests": len(state["requests"])})
                 return
-            self._send(404, {"message": "Not Found"})
+            path = path.replace("/api/v3", "", 1)
+            if path.startswith("/users/"):
+                kind = "User" if path == "/users/a-person" else "Organization"
+                self._send(200, {"login": path[7:], "type": kind})
+            elif path == "/app":
+                self._send(200, app)
+            elif path in ("/orgs/my-org/installation", "/repos/owner/repo/installation"):
+                self._send(200, {"id": 555})
+            elif path.endswith("/actions/runners"):
+                if self.headers.get("Authorization") not in ("Bearer " + pat, "Bearer " + install_token):
+                    self._send(401, {"message": "Bad credentials"})
+                    return
+                self._send(200, {"total_count": len(runners), "runners": list(runners.values())})
+            elif path.rsplit("/", 1)[1] in runners:
+                self._send(200, runners[path.rsplit("/", 1)[1]])
+            else:
+                self._send(404, {"message": "Not Found"})
+
+        def do_DELETE(self):
+            known = runners.pop(urlsplit(self.path).path.rsplit("/", 1)[1], None)
+            self.send_response(204 if known else 404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def do_POST(self):
             path = urlsplit(self.path).path
@@ -79,6 +109,10 @@ def serve(port, state_path, pat, install_token, encoded_jit):
                 save_state(state_path, state)
 
             auth = headers.get("authorization", "")
+            if path.endswith("/app-manifests/ci-code/conversions"):
+                with open(os.path.join(os.path.dirname(state_path), "APP_KEY"), encoding="utf-8") as fp:
+                    self._send(201, dict(app, pem=fp.read()))
+                return
             if path.endswith("/access_tokens") and "/app/installations/" in path:
                 if not auth.startswith("Bearer "):
                     self._send(401, {"message": "Bad credentials"})
@@ -97,8 +131,16 @@ def serve(port, state_path, pat, install_token, encoded_jit):
                 if not headers.get("x-github-api-version"):
                     self._send(400, {"message": "Missing X-GitHub-Api-Version"})
                     return
+                with lock:
+                    runner_id = str(state["next_id"])
+                    state["next_id"] += 1
+                    runners[runner_id] = {
+                        "id": int(runner_id),
+                        "name": (payload or {}).get("name", ""),
+                        "status": "online",
+                    }
                 self._send(201, {
-                    "runner": {"id": 42, "name": (payload or {}).get("name", "")},
+                    "runner": runners[runner_id],
                     "encoded_jit_config": encoded_jit,
                 })
                 return

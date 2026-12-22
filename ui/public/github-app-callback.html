@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<!--
+  Copyright (C) 2026 Genius Dynamics
+  SPDX-License-Identifier: GPL-3.0-or-later
+
+  GitHub sends the browser here twice: after the GitHub App is created, with a
+  one-time code, and after it is installed. The page hands the values over to
+  the Settings page of the module, which is open in another tab of the same
+  origin, through localStorage. The code is worthless without the state value
+  that the module has issued.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
+    <title>GitHub Runner</title>
+    <style>
+      body {
+        margin: 0;
+        padding: 4rem 1.5rem;
+        font-family: "IBM Plex Sans", "Helvetica Neue", Arial, sans-serif;
+        line-height: 1.5;
+        color: #161616;
+        background-color: #f4f4f4;
+      }
+      main {
+        max-width: 36rem;
+        margin: 0 auto;
+        padding: 1.5rem;
+        background-color: #ffffff;
+      }
+      h1 {
+        margin-top: 0;
+        font-size: 1.25rem;
+        font-weight: 600;
+      }
+      a {
+        color: #0f62fe;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1 id="title">Going back to the runner settings&hellip;</h1>
+      <p id="text"></p>
+      <p><a id="back" href="#">Open the runner settings</a></p>
+    </main>
+    <script>
+      (function () {
+        var params = new URLSearchParams(window.location.search);
+        // .../cluster-admin/apps/<instance>/github-app-callback.html
+        var path = /^(.*\/)apps\/([A-Za-z0-9_-]+)\/[^/]*$/.exec(
+          window.location.pathname
+        );
+        var title = document.getElementById("title");
+        var text = document.getElementById("text");
+        if (!path) {
+          title.textContent = "This page was opened from an unexpected address";
+          return;
+        }
+        document.getElementById("back").href =
+          path[1] + "#/apps/" + path[2] + "?page=settings";
+        var message = null;
+        if (params.get("code") && params.get("state")) {
+          message = { code: params.get("code"), state: params.get("state") };
+          title.textContent = "GitHub App created";
+          text.textContent =
+            "Go back to the runner settings to install it. You can close this tab.";
+        } else if (params.get("installation_id")) {
+          message = { installed: true };
+          title.textContent = "GitHub App installed";
+          text.textContent =
+            "The runner connects by itself in a few seconds. You can close this tab.";
+        } else {
+          title.textContent = "GitHub did not complete the setup";
+          text.textContent = "Start again from the runner settings.";
+        }
+        // Do not leave the code in the address bar and in the history
+        window.history.replaceState(null, "", window.location.pathname);
+        if (message) {
+          message.time = Date.now();
+          window.localStorage.setItem(
+            "ns8-github-app-callback:" + path[2],
+            JSON.stringify(message)
+          );
+        }
+      })();
+    </script>
+  </body>
+</html>
