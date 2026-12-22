@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+#
+# Copyright (C) 2026 Genius Dynamics
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Stands in for sdkmanager until the first use: downloads the Android command
+# line tools from Google, puts them in place of itself in the persistent SDK
+# directory, and runs the real sdkmanager. Google asks to accept the licences
+# of the packages as usual: sdkmanager --licenses.
+
+set -euo pipefail
+
+VERSION=17093898
+SHA256=c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3
+SDK="$(readlink -f /usr/local/lib/android/sdk)"
+LATEST="${SDK}/cmdline-tools/latest"
+
+echo "First use: downloading the Android command line tools (${VERSION})..." >&2
+tmp="$(mktemp -d "${SDK}/.cmdline-tools.XXXXXX")"
+trap 'rm -rf "${tmp}"' EXIT
+curl -fsSL --retry 3 -o "${tmp}/tools.zip" \
+    "https://dl.google.com/android/repository/commandlinetools-linux-${VERSION}_latest.zip"
+echo "${SHA256}  ${tmp}/tools.zip" | sha256sum -c --quiet - >&2
+unzip -q "${tmp}/tools.zip" -d "${tmp}"
+rm -rf "${LATEST}"
+mv "${tmp}/cmdline-tools" "${LATEST}"
+rm -rf "${tmp}"
+trap - EXIT
+exec "${LATEST}/bin/sdkmanager" "$@"
