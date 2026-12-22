@@ -93,6 +93,12 @@ Runner status is
     Should Be Equal    ${status}[phase]    ${phase}    ${status}
     RETURN    ${status}
 
+Registered runners
+    ${output}  ${rc} =    Execute Command    curl -fsS -H 'Authorization: Bearer ${INSTALL_TOKEN}' ${MOCK_URL}/api/v3/orgs/my-org/actions/runners
+    ...    return_rc=True
+    Should Be Equal As Integers    ${rc}  0    ${output}
+    RETURN    ${output}
+
 Runner has completed jobs
     [Arguments]    ${count}
     ${status} =    Run action    get-runner-status
@@ -375,11 +381,16 @@ Check a GitHub App is created and connected
     Wait Until Keyword Succeeds    60x    2s    Runner has completed jobs    ${before}[jobs_total] + 1
 
 Check stopping removes the runner from GitHub
+    # The mock does not remove a runner after its job, as GitHub does: look for
+    # the one that is running a job when the service stops
+    ${status} =    Wait Until Keyword Succeeds    60x    1s    Runner status is    busy
+    ${listed} =    Registered runners
+    Should Contain    ${listed}    ${status}[runner_name]
     ${output}  ${rc} =    Stop runner service
     Should Be Equal As Integers    ${rc}  0    ${output}
     Runner status is    stopped
-    ${result} =    Run action    check-connection
-    Should Be Equal As Integers    ${result}[total_runners]    0    ${result}
+    ${listed} =    Registered runners
+    Should Not Contain    ${listed}    ${status}[runner_name]
 
 Check clone and restore hooks recreate 0600 ephemeral.env
     ${rc} =    Execute Command    runagent -m ${module_id} rm -f ephemeral.env

@@ -125,6 +125,8 @@ def build_podman_args(env, runtime_dir, state_dir, controllers=None):
         "--replace",
         "--sdnotify=ignore",
         "--cgroups=no-conmon",
+        # The supervisor already copies the console to the journal
+        "--log-driver=none",
         "--name=%s" % CONTAINER,
         # Map the container's runner user (UID 1000) to the module user so
         # named volumes and (when enabled) the rootless podman.sock are owned
