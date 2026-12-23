@@ -103,6 +103,8 @@
             <p class="muted">
               {{ $t("status.tool_cache") }}:
               {{ formatSize(config.tool_cache_mb) }} &middot;
+              {{ $t("status.dep_cache") }}:
+              {{ formatSize(config.dep_cache_mb) }} &middot;
               {{ $t("status.build_cache") }}:
               {{ formatSize(config.build_cache_mb) }}
             </p>
@@ -123,6 +125,14 @@
                 </cv-structured-list-data>
                 <cv-structured-list-data class="break-word">
                   {{ config.runner_name || $t("status.automatic") }}
+                </cv-structured-list-data>
+              </cv-structured-list-item>
+              <cv-structured-list-item>
+                <cv-structured-list-data>
+                  <strong>{{ $t("status.runner_slots") }}</strong>
+                </cv-structured-list-data>
+                <cv-structured-list-data class="break-word">
+                  {{ config.runner_slots || 1 }}
                 </cv-structured-list-data>
               </cv-structured-list-item>
               <cv-structured-list-item>
@@ -200,6 +210,9 @@
               <cv-structured-list-heading>{{
                 $t("status.job")
               }}</cv-structured-list-heading>
+              <cv-structured-list-heading v-if="runner.runner_slots > 1">{{
+                $t("status.slot")
+              }}</cv-structured-list-heading>
               <cv-structured-list-heading>{{
                 $t("status.result")
               }}</cv-structured-list-heading>
@@ -213,10 +226,13 @@
             <template slot="items">
               <cv-structured-list-item
                 v-for="job in runner.recent_jobs"
-                :key="job.started_at + job.name"
+                :key="[job.slot, job.started_at, job.name].join()"
               >
                 <cv-structured-list-data class="break-word">{{
                   job.name
+                }}</cv-structured-list-data>
+                <cv-structured-list-data v-if="runner.runner_slots > 1">{{
+                  job.slot
                 }}</cv-structured-list-data>
                 <cv-structured-list-data>
                   <NsTag
@@ -409,8 +425,10 @@ export default {
         has_private_key: false,
         runner_name: "",
         runner_labels: "",
+        runner_slots: 1,
         expose_podman_socket: false,
         tool_cache_mb: 0,
+        dep_cache_mb: 0,
         build_cache_mb: 0,
         cache_size_mb: 0,
         configured: false,
@@ -419,6 +437,7 @@ export default {
       },
       runner: {
         runner_version: "",
+        runner_slots: 1,
         recent_jobs: [],
         jobs_total: 0,
         jobs_failed: 0,
