@@ -211,6 +211,12 @@ class ContainerScriptTests(unittest.TestCase):
         self.assertTrue(calls[1].endswith("-- cowsay libfoo2"), calls[1])
         self.assertIn("--no-install-recommends", calls[1])
 
+    def test_extra_package_with_longer_namesakes(self):
+        # apt-cache lists every name with the prefix, the wanted one first
+        self.fake("apt-cache", 'echo "$2"\nfor i in $(seq 1 20000); do echo "$2-$i"; done\n')
+        proc = self.run_bash("install_extra_packages", EXTRA_PACKAGES="cowsay")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+
     def test_no_extra_packages(self):
         proc = self.run_bash("install_extra_packages", EXTRA_PACKAGES="")
         self.assertEqual(proc.returncode, 0, proc.stdout)

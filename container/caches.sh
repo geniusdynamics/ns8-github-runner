@@ -157,7 +157,7 @@ prune_dependency_cache() (
 # validates the names; they are checked again because they reach a root shell.
 install_extra_packages() {
     local -a packages=()
-    local package
+    local package names
     read -r -a packages <<< "${EXTRA_PACKAGES:-}"
     (( ${#packages[@]} )) || return 0
 
@@ -171,7 +171,10 @@ install_extra_packages() {
     sudo -n apt-get -q update || return 1
     for package in "${packages[@]}"; do
         # apt-get reads an unknown name with dots as a regular expression
-        if ! apt-cache pkgnames "${package}" | grep -qxF -- "${package}"; then
+        # No pipe into grep: it stops at the first match, and with pipefail the
+        # SIGPIPE of apt-cache would reject a package that exists
+        names="$(apt-cache pkgnames "${package}")" || return 1
+        if ! grep -qxF -- "${package}" <<< "${names}"; then
             echo "ERROR: unknown extra package: ${package}" >&2
             return 1
         fi
