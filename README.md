@@ -226,23 +226,28 @@ jobs:
 
 ### Node.js with `npm ci`
 
-`npm` already keeps its cache on the persistent volume. Do not use the `cache:` option of
-`actions/setup-node`: it downloads the cache from GitHub and uploads it again, which is slower than the
-copy on the node.
+`npm` and `npx` already use `~/.npm`, a real directory of the slot's persistent cache. Do not turn on
+the cache options of `actions/setup-node` (the `cache:` option, or `package-manager-cache` which is on by
+default in setup-node v5 and later for npm): they upload and download the persistent cache whenever the
+lock file changes, which is slower than the copy on the node.
 
 ```yaml
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
+          package-manager-cache: false
       - run: npm ci --prefer-offline --no-audit --no-fund
       - run: npm test
 ```
 
-The first run downloads every package; the next runs, also in other repositories of the same runner, take
-them from the node. pnpm and Yarn work the same way. `setup-pnpm`, `setup-python`, `setup-go` and
-`setup-java` have similar cache options: turn them off too. For Go this matters, because unpacking a
-GitHub cache over the existing read-only module cache fails with many `File exists` errors:
+The first job of a slot downloads every package; later jobs in the same slot, also of other repositories,
+take them from the node. The npm cache is private to the slot, because parallel `npx` calls are not safe
+on one npm cache. The pnpm store, pip, uv, Go, Playwright and Corepack caches are shared by all slots;
+Yarn, Maven, Gradle, Cargo and the other caches listed in [Cache management](#cache-management) are per
+slot too. `setup-pnpm`, `setup-python` and `setup-go` have similar cache options: turn them off as well.
+For Go this matters twice: unpacking a GitHub cache over the existing read-only module cache fails with
+many `File exists` errors, and the module cache is already on the node:
 
 ```yaml
       - uses: actions/setup-go@v5
@@ -250,6 +255,10 @@ GitHub cache over the existing read-only module cache fails with many `File exis
           go-version: stable
           cache: false
 ```
+
+The cache options of `actions/cache@v4` and `setup-java` work on these paths: they are real directories,
+so their archives contain the cached files, and a restore writes into the persistent directory of the
+slot. They are still a second, slower copy of what is already on the node.
 
 ### Playwright
 
@@ -259,10 +268,12 @@ GitHub cache over the existing read-only module cache fails with many `File exis
       - run: npx playwright test
 ```
 
-`playwright install` downloads a browser once per Playwright version; later jobs find it and return at
-once. `--with-deps` is not needed for Chromium. For Firefox or WebKit add `--with-deps`, or name their
-libraries under **Extra packages** so that they are not installed during the job. Browsers of other
-Playwright versions are kept (`PLAYWRIGHT_SKIP_BROWSER_GC=1`) until the cache is pruned or cleared.
+`playwright install` downloads a browser once per Playwright version; later jobs, in any slot, find it
+and return at once. The browsers are in the shared part of the persistent cache
+(`PLAYWRIGHT_BROWSERS_PATH`). `--with-deps` is not needed for Chromium. For Firefox or WebKit add
+`--with-deps`, or name their libraries under **Extra packages** so that they are not installed during the
+job. Browsers of other Playwright versions are kept (`PLAYWRIGHT_SKIP_BROWSER_GC=1`) until the cache is
+pruned or cleared.
 
 ### A PostgreSQL service in a job
 
@@ -396,38 +407,50 @@ Slot `N` above 1 has its own `ephemeral-N.env`, `runner-status-N.json`, `last-er
 `jit-status-N.json`, `runner-cache-N` and `runner-buildcache-N`, with the same rules.
 
 A clone or a restored instance starts without the transient files of its source, so it never removes
-the runner that the source has registered.
+the runner that the source has registered. Cloning or moving an instance copies its settings and state
+files, not the cache volumes: `imageroot/etc/state-filter-rules.rsync` excludes them from the transfer,
+so the new instance starts with empty caches.
 
 ## Cache management
 
 | Cache | Contents | Shared by slots | Limit |
 | :--- | :--- | :--- | :--- |
 | Tool cache | Node, Python, Go … installed by `setup-*` actions, Android SDK | no | none |
-| Dependency cache | downloads and build caches of package managers, browsers | yes, see below | `dep_cache_max_gb`, default 30 |
+| Dependency cache | downloads and build caches of package managers, browsers | see below | `dep_cache_max_gb`, default 30 |
 | BuildKit cache | `/home/runner/.buildx-cache` | no | `cache_max_gb`, default 15, per slot |
 
-The dependency cache is one volume. A tool shares its directory between slots when it can be used by two
-jobs at the same time; the others get a directory per slot:
+The dependency cache is one volume, `runner-depcache`. Its contents are real directories, never links:
+the directories that package managers use at a standard path under `$HOME` are bind-mounted there by
+the supervisor from the slot's directory of the volume. They are per slot. Tools with their own cache
+location are pointed at the volume with environment variables; some of those directories are shared by
+all slots, the others are per slot.
 
-| Tool | Location in the cache | Set by |
-| :--- | :--- | :--- |
-| npm | `npm` | `npm_config_cache` |
-| pnpm | `pnpm-store` | `store-dir` in the pnpm settings |
-| pip, uv | `pip`, `uv` | `PIP_CACHE_DIR`, `UV_CACHE_DIR` |
-| Go modules and builds | `go/mod`, `go/build` | `GOMODCACHE`, `GOCACHE` |
-| Playwright, Corepack | `ms-playwright`, `corepack` | `PLAYWRIGHT_BROWSERS_PATH`, `COREPACK_HOME` |
-| Puppeteer, Cypress, Composer, NuGet, Bun, Deno | `slot-N/…` | their cache variables |
-| Yarn, Maven, Gradle (`caches`, `wrapper`), Cargo (`registry`, `git`), node-gyp, Electron | `slot-N/…` | symlinks in `$HOME` |
+| Tool | Where it lives | How it is set up | Slots |
+| :--- | :--- | :--- | :--- |
+| npm, npx | `slot-N/npm` at `~/.npm` | bind mount | per slot |
+| Maven | `slot-N/maven-repository`, `slot-N/maven-wrapper` at `~/.m2/repository`, `~/.m2/wrapper` | bind mounts | per slot |
+| Gradle | `slot-N/gradle-caches`, `slot-N/gradle-wrapper` at `~/.gradle/caches`, `~/.gradle/wrapper` | bind mounts | per slot |
+| Cargo | `slot-N/cargo-registry`, `slot-N/cargo-git` at `~/.cargo/registry`, `~/.cargo/git` | bind mounts | per slot |
+| Yarn 1, Yarn 2+ | `slot-N/yarn` at `~/.cache/yarn`; `slot-N/yarn-berry` at `~/.yarn/berry` | bind mounts | per slot |
+| node-gyp, Electron, electron-builder | `slot-N/…` at `~/.cache/node-gyp`, `~/.cache/electron`, `~/.cache/electron-builder` | bind mounts | per slot |
+| Puppeteer, Cypress, Composer, NuGet, Bun, Deno | `slot-N/…` | `PUPPETEER_CACHE_DIR`, `CYPRESS_CACHE_FOLDER`, `COMPOSER_CACHE_DIR`, `NUGET_PACKAGES`, `BUN_INSTALL_CACHE_DIR`, `DENO_DIR` | per slot |
+| pnpm | `pnpm-store` | `store-dir` in the pnpm settings | shared |
+| pip, uv | `pip`, `uv` | `PIP_CACHE_DIR`, `UV_CACHE_DIR` | shared |
+| Go modules and builds | `go/mod`, `go/build` | `GOMODCACHE`, `GOCACHE` | shared |
+| Playwright, Corepack | `ms-playwright`, `corepack` | `PLAYWRIGHT_BROWSERS_PATH`, `COREPACK_HOME` | shared |
 
-A workflow that sets one of these variables itself wins. Settings and credential files next to the cached
-directories (`~/.npmrc`, `~/.m2/settings.xml`, `~/.gradle/gradle.properties`, `~/.cargo/credentials.toml`)
-stay in the job container and are deleted with it. Turn **Dependency cache** off (`dependency_cache`) to
-give every job empty caches again.
+A tool shares a directory between slots only when it locks or writes atomically inside it. A workflow
+that sets one of these variables itself wins. Settings and credential files next to the cache directories
+(`~/.npmrc`, `~/.m2/settings.xml`, `~/.gradle/gradle.properties`, `~/.cargo/credentials.toml`) are outside
+the bind mounts and stay in the job container, where they are deleted with it. Turn **Dependency cache**
+off (`dependency_cache`) to give every job empty caches again.
 
 Before a runner starts, the dependency cache is pruned when it is larger than `dep_cache_max_gb`: whole
 tool directories are removed, largest first, until it fits. It is never pruned while a job runs, so with
-several busy slots it can be over the limit for a while. `0` turns pruning off. The BuildKit cache of a
-slot is emptied before a job when it exceeds `cache_max_gb`.
+several busy slots it can be over the limit for a while. `0` turns pruning off. At the same start, files
+in the dependency cache that belong to another user (a job that ran a tool with `sudo -E`) are given back
+to the runner, when no job is running. The BuildKit cache of a slot is emptied before a job when it
+exceeds `cache_max_gb`.
 
 The Settings page shows the size of the three caches. Clear them all and remove dangling container images
 of this module user with the **Clear cache** button or:
@@ -438,7 +461,10 @@ api-cli run module/github-runner1/clear-cache --data '{}'
 
 **Clear cache does nothing while a job runs** in any slot: it returns `"job_running": true` and an error
 message. Run it again when the runner is idle. The result reports the `tool`, `dependency` and `build`
-caches separately. Tagged base images and the runner app image stay cached for fast restarts.
+caches separately. Tagged base images and the runner app image stay cached for fast restarts. A runner
+container that is already waiting for a job keeps its bind mounts: its next job works, but writes to a
+cache directory that was cleared while it waited stay in that container. New runners bind the fresh
+directories.
 
 ## Security
 

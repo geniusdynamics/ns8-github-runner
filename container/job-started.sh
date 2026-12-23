@@ -24,8 +24,8 @@ fi
 # the output of this hook open, or the runner would wait for it.
 setsid sleep infinity < /dev/null > /dev/null 2>&1 &
 
-# The cache may have been emptied since this runner started
+# The tool cache may have been cleared since this runner started
 here="$(dirname "${BASH_SOURCE[0]}")"
 # shellcheck source=caches.sh
-source "${here}/caches.sh" && restore_cache_dirs && prepare_android_sdk
+source "${here}/caches.sh" && prepare_android_sdk
 exit 0

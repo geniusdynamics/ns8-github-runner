@@ -44,6 +44,28 @@ TOOL_VOLUME = "runner-cache"
 BUILD_VOLUME = "runner-buildcache"
 DEP_VOLUME = "runner-depcache"
 
+# Directories under $HOME that package managers use by default and that are
+# bind-mounted from the directory of one slot in the dependency cache volume:
+# (name in the slot directory, path in $HOME). They stay real directories, so
+# tar-based actions such as actions/cache save and restore their contents, and
+# a restore cannot replace them with a link to another slot or runner.
+# Tools with a concurrency-safe shared directory use environment variables
+# instead (container/caches.sh).
+DEPCACHE_BINDS = [
+    ("npm", ".npm"),
+    ("maven-repository", ".m2/repository"),
+    ("maven-wrapper", ".m2/wrapper"),
+    ("gradle-caches", ".gradle/caches"),
+    ("gradle-wrapper", ".gradle/wrapper"),
+    ("cargo-registry", ".cargo/registry"),
+    ("cargo-git", ".cargo/git"),
+    ("yarn", ".cache/yarn"),
+    ("yarn-berry", ".yarn/berry"),
+    ("node-gyp", ".cache/node-gyp"),
+    ("electron", ".cache/electron"),
+    ("electron-builder", ".cache/electron-builder"),
+]
+
 ENV_KEYS = [
     "GITHUB_URL",
     "AUTH_MODE",
@@ -767,6 +789,37 @@ def display_settings(env):
     }
 
 
+def depcache_mountpoint(podman_cmd="podman"):
+    """Return the host mount point of runner-depcache, creating the volume."""
+    def podman(*args):
+        return subprocess.run(
+            [podman_cmd] + list(args),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
+        )
+
+    try:
+        proc = podman("volume", "inspect", "--format", "{{.Mountpoint}}", DEP_VOLUME)
+        if proc.returncode != 0:
+            podman("volume", "create", DEP_VOLUME)
+            proc = podman("volume", "inspect", "--format", "{{.Mountpoint}}", DEP_VOLUME)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("Cannot prepare the %s volume: %s" % (DEP_VOLUME, exc))
+    path = proc.stdout.strip()
+    if proc.returncode != 0 or not path:
+        raise RuntimeError(
+            "Cannot inspect the %s volume: %s" % (DEP_VOLUME, (proc.stderr or "").strip()[:200])
+        )
+    return path
+
+
+def prepare_depcache_binds(mountpoint, slot=1):
+    """Create the directories that are bind-mounted into the container of a slot."""
+    slot_dir = os.path.join(mountpoint, "slot-%d" % slot)
+    for source, _target in DEPCACHE_BINDS:
+        os.makedirs(os.path.join(slot_dir, source), exist_ok=True)
+    return slot_dir
+
+
 def cache_volumes():
     """Return {name: mountpoint} of the existing cache volumes of all slots.
 
@@ -785,11 +838,13 @@ def cache_volumes():
     return {name: found[name] for name in names + [DEP_VOLUME] if name in found}
 
 
-def cache_container_args(image, volumes):
+def cache_container_args(image, volumes, name=None):
     """Return a podman command with the cache volumes in /data and a shell.
 
     Root in the user namespace can read and remove what jobs leave behind:
-    files created with sudo and the read-only modules of Go.
+    files created with sudo and the read-only modules of Go. A named
+    container can be removed when its client times out; it keeps running
+    otherwise.
     """
     args = [
         "podman", "run", "--rm", "--network=none",
@@ -799,9 +854,35 @@ def cache_container_args(image, volumes):
         "--security-opt=label=level:s0",
         "--entrypoint=/bin/sh",
     ]
+    if name:
+        args.insert(2, "--name=%s" % name)
     # Shared label: a private one (:Z) would lock a running job out
     args += ["--volume=%s:/data/%s:z" % (vol, vol) for vol in volumes]
     return args + [image, "-c"]
+
+
+def run_cache_container(command, name, timeout):
+    """Run a named cache container; kill it if the client times out.
+
+    subprocess.run kills only the podman client on timeout, not the container.
+    Returns (exit code, stdout, error text); the exit code is None on timeout.
+    """
+    try:
+        proc = subprocess.run(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        try:
+            subprocess.run(
+                [command[0], "rm", "-f", name],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return None, "", "no answer in %d seconds" % timeout
+    except OSError as exc:
+        return 127, "", str(exc)
+    return proc.returncode, proc.stdout, (proc.stderr or "").strip()[-300:]
 
 
 def cache_kind(volume):

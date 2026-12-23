@@ -186,9 +186,15 @@ RUN set -eux; \
     ./bin/installdependencies.sh; \
     apt-get purge -y --auto-remove >/dev/null 2>&1 || true; \
     rm -rf /var/lib/apt/lists/*; \
-    mkdir -p _work/_tool .buildx-cache .depcache .local/share/containers; \
+    mkdir -p _work/_tool .buildx-cache .depcache .local/share/containers \
+        .npm .m2/repository .m2/wrapper/dists .gradle/caches .gradle/wrapper \
+        .cargo/registry .cargo/git .cache/yarn .yarn/berry .cache/node-gyp \
+        .cache/electron .cache/electron-builder; \
     chown -R runner:runner /home/runner
 
+# Package manager cache directories are bind-mounted from the dependency cache
+# volume at these paths (DEPCACHE_BINDS in github_runner_conf.py); their parent
+# directories must belong to runner, or Podman would create them as root.
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY --chmod=0644 caches.sh /usr/local/lib/ns8-runner/caches.sh
 COPY --chmod=0755 job-started.sh /usr/local/lib/ns8-runner/job-started.sh

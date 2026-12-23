@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+import uuid
 
 import github_runner_conf as conf
 
@@ -62,6 +63,10 @@ def run(command, timeout):
     return proc.returncode, proc.stdout, proc.stderr.strip()[-300:]
 
 
+def container_name():
+    return "github-runner-clear-%d-%s" % (os.getpid(), uuid.uuid4().hex[:8])
+
+
 def lock_command(directory):
     return ["flock", "-n", "-x", "-E", str(LOCK_BUSY), directory + "/.lock"]
 
@@ -72,10 +77,13 @@ def clear_with_container(volumes):
     mounts = list(dict.fromkeys(list(volumes) + [conf.DEP_VOLUME]))
     # The runner user must keep owning a volume that is mounted here first
     script = 'chown 1000:1000 /data/*; exec "$@"'
-    command = conf.cache_container_args(image, mounts) + [script, "sh"]
+    # A named container can be removed when the client times out, instead of
+    # deleting files and holding the lock unseen
+    name = container_name()
+    command = conf.cache_container_args(image, mounts, name) + [script, "sh"]
     command += lock_command("/data/" + conf.DEP_VOLUME)
     command += ["sh", "-c", CLEAR.replace("PREPARE", ":"), "sh"]
-    return run(command + ["/data/" + vol for vol in volumes], CLEAR_TIMEOUT)
+    return conf.run_cache_container(command + ["/data/" + vol for vol in volumes], name, CLEAR_TIMEOUT)
 
 
 def clear_with_unshare(volumes):

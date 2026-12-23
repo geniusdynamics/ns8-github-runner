@@ -95,7 +95,8 @@ with the credentials it was created with, even if the settings have changed.
 
 The app image must contain `/home/runner/_work`, owned by the runner. It is the
 parent of the `runner-cache` mount point: Podman creates a missing parent owned
-by root, and then the runner comes online but fails every job.
+by root, and then the runner comes online but fails every job. The same holds
+for the parents and mount points of the dependency cache binds.
 
 ## GitHub App creation
 
@@ -157,10 +158,23 @@ the source instance, which the copy must not remove.
 - `/home/runner/.buildx-cache` -> `runner-buildcache[-N]`, one per slot: a
   local BuildKit cache export is not safe for two writers.
 - `/home/runner/.depcache` -> `runner-depcache`, all slots.
-  `container/caches.sh` points the package managers at it with environment
-  variables, the pnpm settings and symlinks in `$HOME`. A tool shares its
-  directory between slots only when it locks or writes atomically inside that
-  directory; the others get `slot-N/`.
+  - The standard directories of npm, Maven, Gradle, Cargo, Yarn, node-gyp and
+    Electron are real directories inside `slot-N/` of the volume, bind-mounted
+    at their path under `$HOME` by the supervisor (`DEPCACHE_BINDS` in
+    `github_runner_conf.py`). The supervisor inspects the volume, creates the
+    directories and passes their host paths to Podman; the image contains the
+    mount points and their parents owned by the runner.
+  - `container/caches.sh` points pip, uv, pnpm, Go, Playwright, Corepack and
+    the other per-slot tools at the volume with environment variables or
+    settings files.
+
+  A tool shares a directory between slots only when it locks or writes
+  atomically inside that directory; the others get `slot-N/`. Nothing in
+  `$HOME` is a symlink into the volume, so tar-based actions such as
+  `actions/cache` and the cache options of `setup-java` or `setup-node`
+  archive and restore real directories: their contents come from and land in
+  the persistent cache of the slot, and an archive restored on another runner
+  holds real files.
 
 ### The cache lock
 
@@ -175,14 +189,25 @@ slots, because they share the kernel and the file system.
   job that starts while they work waits in the hook.
 
 An idle runner holds no lock, so maintenance is not blocked by the other slots
-waiting for work.
+waiting for work. Under the exclusive lock, pruning also returns files owned
+by another user (created by a job with `sudo -E`) to the runner, so one job
+cannot break the cache for the later ones.
 
 `get-configuration` measures the volumes and `clear-cache` empties them from a
 container of the app image as root of the user namespace, which also removes
-read-only Go modules and files that jobs created with `sudo`. `clear-cache`
+read-only Go modules and files that jobs created with `sudo`. Both run in a
+named container; when the client times out the action removes that container,
+so less than one keeps deleting files or holding the lock unseen. `clear-cache`
 removes the volumes of slots that are no longer configured and prunes dangling
 images of the module user's rootless storage. The module app image and tagged
 base images are preserved for fast restarts.
+
+### Clone and move
+
+`imageroot/etc/state-filter-rules.rsync` excludes the cache volumes from the
+transfer done by `clone-module` and `transfer-state`, so a copied or moved
+instance starts with empty caches and does not wait for gigabytes of
+downloads. State files and the module's other volumes are copied as before.
 
 ## Extra packages
 

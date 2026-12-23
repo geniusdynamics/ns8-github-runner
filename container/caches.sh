@@ -7,30 +7,20 @@
 # Sourced by entrypoint.sh.
 #
 # DEPCACHE_DIR is the volume runner-depcache, shared by all slots of the
-# instance. Two jobs can therefore use it at the same time, so:
-# - a tool gets one shared directory only when it locks or writes atomically
-#   inside its cache directory (npm, pnpm, pip, uv, Go, Playwright, Corepack);
-# - every other tool gets a directory per slot. Cargo, for example, keeps its
-#   lock outside the registry it protects, and Gradle talks to the lock owner
-#   over the loopback of its own container.
+# instance. Two jobs can therefore use it at the same time.
+#
+# The directories of package managers whose standard path under $HOME matters
+# to actions/cache and setup-* actions (npm, Maven, Gradle, Cargo, Yarn,
+# node-gyp, Electron) live in the slot directory of the volume and are
+# bind-mounted at that path by the supervisor (see DEPCACHE_BINDS in
+# github_runner_conf.py). They are real directories, not links, so an archive
+# made by actions/cache holds their contents.
+#
+# The tools below get a shared directory only when they lock or write
+# atomically inside their cache directory; every other tool gets a directory
+# per slot through an environment variable.
 
 DEPCACHE_DIR="${DEPCACHE_DIR:-/home/runner/.depcache}"
-
-# Download directories that have no setting of their own, as PATH_IN_HOME:NAME
-# in the slot directory. Only these: their parents hold settings and
-# credentials that workflows write, and those must not survive the job.
-CACHE_LINKS=(
-    .cache/yarn:yarn
-    .yarn/berry:yarn-berry
-    .m2/repository:maven
-    .gradle/caches:gradle/caches
-    .gradle/wrapper:gradle/wrapper
-    .cargo/registry:cargo/registry
-    .cargo/git:cargo/git
-    .cache/node-gyp:node-gyp
-    .cache/electron:electron
-    .cache/electron-builder:electron-builder
-)
 
 # A job holds a shared lock on this file while it runs (job-started.sh).
 # Removing cached files needs the exclusive lock.
@@ -40,19 +30,8 @@ depcache_lock_file() {
     printf '%s\n' "${lock}"
 }
 
-# Put a tool directory of HOME into the cache. The container is new, so there
-# is nothing to move aside.
-link_cache() { # link_cache PATH_IN_HOME CACHE_DIR
-    local path="$1" target="$2"
-    mkdir -p "${target}" "$(dirname "${path}")" || return 0
-    if [[ -d "${path}" && ! -L "${path}" ]]; then
-        rmdir "${path}" 2>/dev/null || return 0
-    fi
-    ln -sfn "${target}" "${path}"
-}
-
-# Point the usual package managers at the cache. Jobs inherit the environment
-# of the runner, so no workflow has to change.
+# Point the package managers at the cache. Jobs inherit the environment of
+# the runner, so no workflow has to change.
 setup_dependency_caches() {
     [[ "${DEPENDENCY_CACHE:-true}" == "false" ]] && return 0
     local shared="${DEPCACHE_DIR}" slot="${DEPCACHE_DIR}/slot-${RUNNER_SLOT:-1}"
@@ -61,7 +40,8 @@ setup_dependency_caches() {
         return 0
     }
 
-    export npm_config_cache="${shared}/npm"
+    # Shared by all slots: these tools lock or write atomically inside their
+    # cache directory, or only read it after downloading to a temporary file.
     export PIP_CACHE_DIR="${shared}/pip"
     export UV_CACHE_DIR="${shared}/uv"
     # The cache and the workspace are different file systems
@@ -80,29 +60,14 @@ setup_dependency_caches() {
     printf 'store-dir=%s\n' "${shared}/pnpm-store" > "${HOME}/.config/pnpm/rc"
     printf 'storeDir: "%s"\n' "${shared}/pnpm-store" > "${HOME}/.config/pnpm/config.yaml"
 
+    # One directory per slot: these tools have no lock inside the cache or
+    # keep settings next to it (credentials stay in the container).
     export PUPPETEER_CACHE_DIR="${slot}/puppeteer"
     export CYPRESS_CACHE_FOLDER="${slot}/cypress"
     export COMPOSER_CACHE_DIR="${slot}/composer"
     export NUGET_PACKAGES="${slot}/nuget"
     export BUN_INSTALL_CACHE_DIR="${slot}/bun"
     export DENO_DIR="${slot}/deno"
-    local link
-    for link in "${CACHE_LINKS[@]}"; do
-        link_cache "${HOME}/${link%:*}" "${slot}/${link#*:}"
-    done
-}
-
-# Recreate what the links point to. The cache can be pruned or cleared while a
-# runner waits for its job, and a tool cannot create a directory through a link
-# that points to nothing.
-restore_cache_dirs() {
-    local link path
-    for link in "${CACHE_LINKS[@]}"; do
-        path="${HOME}/${link%:*}"
-        if [[ -L "${path}" ]]; then
-            mkdir -p "$(readlink "${path}")" || echo "WARNING: cannot restore ${path}" >&2
-        fi
-    done
 }
 
 # The Android SDK is in the tool cache, which starts empty and can be cleared.
@@ -117,21 +82,39 @@ prepare_android_sdk() {
 }
 
 # Remove whole tool directories, largest first, until the cache fits in
-# DEP_CACHE_MAX_GB (0: never). Removing single files would leave the indexes of
-# the tools pointing at nothing. Root in the container is needed for the
-# read-only Go modules and for files that jobs created with sudo.
+# DEP_CACHE_MAX_GB (0: never), and give root-owned files back to the runner.
+# Removing single files would leave the indexes of the tools pointing at
+# nothing. Root in the container is needed for the read-only Go modules and
+# for files that jobs created with sudo; those would otherwise stop npm, pnpm
+# or pip for all later jobs.
+#
+# Runs under the exclusive lock only: a running job uses the cache.
 prune_dependency_cache() (
-    local max_gb="${DEP_CACHE_MAX_GB:-30}" max_kb total_kb kb dir entry
+    local max_gb="${DEP_CACHE_MAX_GB:-30}" max_kb=0 total_kb kb dir entry
+    local uid gid
     local -a units=()
-    [[ "${max_gb}" =~ ^[0-9]+$ ]] && (( max_gb > 0 )) || return 0
-    max_kb=$(( max_gb * 1024 * 1024 ))
+    uid="$(id -u)"
+    gid="$(id -g)"
 
     exec 9< "$(depcache_lock_file)" || return 0
     # A job is running in one of the slots: leave it for a later start
     flock -n -x 9 || return 0
 
-    total_kb="$(sudo -n du -sk "${DEPCACHE_DIR}" 2>/dev/null | cut -f1)"
-    total_kb="${total_kb:-0}"
+    if [[ "${DEPENDENCY_CACHE:-true}" != "false" ]]; then
+        # Do not follow links (none are created now, an older volume may have
+        # some) and stay on the volume's file system
+        if ! sudo -n find "${DEPCACHE_DIR}" -xdev \
+            \( ! -uid "${uid}" -o ! -gid "${gid}" \) \
+            -exec chown -h "${uid}:${gid}" -- {} + 2>/dev/null; then
+            echo "WARNING: cannot repair the ownership of the dependency cache" >&2
+        fi
+    fi
+
+    [[ "${max_gb}" =~ ^[0-9]+$ ]] && (( max_gb > 0 )) || return 0
+    max_kb=$(( max_gb * 1024 * 1024 ))
+
+    total_kb="$(sudo -n du -sk -- "${DEPCACHE_DIR}" 2>/dev/null | cut -f1)"
+    [[ "${total_kb}" =~ ^[0-9]+$ ]] || total_kb=0
     (( total_kb > max_kb )) || return 0
     echo "Pruning the dependency cache (${total_kb} KB, limit ${max_gb} GB)..."
 
@@ -146,11 +129,17 @@ prune_dependency_cache() (
     done
     (( ${#units[@]} )) || return 0
 
-    while read -r kb dir; do
+    # NUL-separated records: a file name can contain a newline, and the
+    # directory names come from the cache that jobs write
+    while IFS=$'\t' read -r -d '' kb dir; do
+        [[ "${kb}" =~ ^[0-9]+$ ]] || continue
+        [[ "${dir}" == "${DEPCACHE_DIR}/"* ]] || continue
         (( total_kb > max_kb )) || break
         echo "Removing ${dir} (${kb} KB)"
-        sudo -n rm -rf -- "${dir}" && total_kb=$(( total_kb - kb ))
-    done < <(sudo -n du -sk "${units[@]}" 2>/dev/null | sort -rn)
+        if sudo -n rm -rf -- "${dir}"; then
+            total_kb=$(( total_kb - kb ))
+        fi
+    done < <(sudo -n du -0 -sk -- "${units[@]}" 2>/dev/null | sort -z -rn)
 )
 
 # Debian packages that the administrator wants in every job. The module

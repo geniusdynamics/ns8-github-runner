@@ -118,8 +118,13 @@ def selinux_enabled():
     return os.path.exists("/sys/fs/selinux/enforce")
 
 
-def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=False, slot=1):
-    """Return (podman command, warning codes) for one runner container."""
+def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=False, slot=1, depcache=None):
+    """Return (podman command, warning codes) for one runner container.
+
+    depcache is the host mount point of runner-depcache, needed when the
+    dependency cache is enabled: the standard cache directories of the slot
+    are bind-mounted from it so they are real directories to every tool.
+    """
     ephemeral = conf.slot_file(state_dir, conf.EPHEMERAL_FILE, slot)
     if not ephemeral.is_file():
         raise RuntimeError("Missing %s: the runner has not been registered" % ephemeral)
@@ -161,6 +166,12 @@ def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=Fal
         # the overlay of the container; an unnamed volume goes away with it.
         "--volume=/home/runner/.local/share/containers",
     ]
+    if settings["dependency_cache"]:
+        if not depcache:
+            raise RuntimeError("The mount point of the dependency cache volume is missing")
+        slot_dir = os.path.join(depcache, "slot-%d" % slot)
+        for source, target in conf.DEPCACHE_BINDS:
+            args.append("--volume=%s:/home/runner/%s:z" % (os.path.join(slot_dir, source), target))
 
     # Podman refuses to start a container with a limit that systemd has not
     # delegated to the module user: run without the limit and tell it.
@@ -517,15 +528,20 @@ class Supervisor:
         try:
             env = dict(os.environ)
             env.update(conf.load_environment(self.state_dir))
+            settings = conf.display_settings(env)
+            depcache = None
+            if settings["dependency_cache"]:
+                depcache = conf.depcache_mountpoint(PODMAN)
+                conf.prepare_depcache_binds(depcache, self.slot)
             args, warnings = build_podman_args(
                 env, self.runtime_dir, self.state_dir, delegated_controllers(), selinux_enabled(),
-                self.slot,
+                self.slot, depcache,
             )
             self.status.update(warnings=warnings)
             for warning in warnings:
                 log("WARNING: %s: this node does not delegate the cgroup controller" % warning)
             if not self.stopping.is_set():
-                packages = conf.display_settings(env)["extra_packages"]
+                packages = settings["extra_packages"]
                 cycle, code = self.run_container(
                     args, session, runner_id, START_TIMEOUT_PACKAGES if packages else START_TIMEOUT
                 )
