@@ -37,17 +37,27 @@ for d in "$@"; do
     PREPARE
     ok=1
     if [ "$d" = "$depcache" ]; then
-        for entry in "$d"/*; do
-            [ -e "$entry" ] || continue
+        for entry in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
             case "${entry##*/}" in
+                .lock) continue ;;
                 slot-*)
-                    for sub in "$entry"/*; do
-                        [ -e "$sub" ] || continue
-                        case "${sub##*/}" in
-                            %s) find "$sub" -mindepth 1 -exec rm -rf -- {} + || ok=0 ;;
-                            *) rm -rf -- "$sub" || ok=0 ;;
-                        esac
-                    done ;;
+                    if [ -d "$entry" ] && [ ! -L "$entry" ]; then
+                        for sub in "$entry"/* "$entry"/.[!.]* "$entry"/..?*; do
+                            [ -e "$sub" ] || [ -L "$sub" ] || continue
+                            case "${sub##*/}" in
+                                %s)
+                                    if [ -d "$sub" ] && [ ! -L "$sub" ]; then
+                                        find "$sub" -mindepth 1 -exec rm -rf -- {} + || ok=0
+                                    else
+                                        rm -rf -- "$sub" || ok=0
+                                    fi ;;
+                                *) rm -rf -- "$sub" || ok=0 ;;
+                            esac
+                        done
+                    else
+                        rm -rf -- "$entry" || ok=0
+                    fi ;;
                 *) rm -rf -- "$entry" || ok=0 ;;
             esac
         done

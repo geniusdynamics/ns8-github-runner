@@ -1219,8 +1219,18 @@ class HostTests(unittest.TestCase):
         for name in ("slot-1/npm", "slot-1/maven-repository", "slot-2/gradle-caches"):
             (dep / name / "old").mkdir(parents=True)
             (dep / name / "old" / "file").write_text("x")
+            (dep / name / ".dot").write_text("x")
         (dep / "slot-1/other").mkdir(parents=True)
         (dep / "slot-1/other/file").write_text("x")
+        # Hidden entries and dangling symlinks must go too
+        (dep / "slot-1/.hidden-dir").mkdir(parents=True)
+        (dep / "slot-1/.hidden-dir/file").write_text("x")
+        (dep / ".hidden").write_text("x")
+        (dep / "dangling").symlink_to("/nonexistent-root")
+        (dep / "slot-1/dangling").symlink_to("/nonexistent-slot")
+        (dep / "slot-1/.hidden-link").symlink_to("/nonexistent-hidden")
+        # A link where a bind directory belongs is not kept
+        (dep / "slot-1/yarn").symlink_to("/nonexistent-yarn")
         (dep / "pip").mkdir(parents=True)
         (dep / "pip/file").write_text("x")
         (dep / ".lock").touch()
@@ -1231,8 +1241,9 @@ class HostTests(unittest.TestCase):
         for name in ("slot-1/npm", "slot-1/maven-repository", "slot-2/gradle-caches"):
             self.assertTrue((dep / name).is_dir(), name)
             self.assertEqual(list((dep / name).iterdir()), [], name)
-        self.assertFalse((dep / "slot-1/other").exists())
-        self.assertFalse((dep / "pip").exists())
+        for gone in ("slot-1/other", "slot-1/.hidden-dir", ".hidden", "dangling", "pip",
+                     "slot-1/dangling", "slot-1/.hidden-link", "slot-1/yarn"):
+            self.assertFalse((dep / gone).exists() or (dep / gone).is_symlink(), gone)
         self.assertTrue((dep / ".lock").exists())
 
     def test_clear_cache_uses_a_named_container(self):
@@ -1325,6 +1336,9 @@ class HostTests(unittest.TestCase):
             (dep / name / "old/file").write_text("x")
         (dep / "slot-1/other").mkdir(parents=True)
         (dep / "slot-1/other/file").write_text("x")
+        (dep / "slot-1/.hidden-dir").mkdir(parents=True)
+        (dep / "slot-1/.hidden-dir/file").write_text("x")
+        (dep / ".hidden").write_text("x")
         (dep / "pip").mkdir(parents=True)
         (dep / "pip/file").write_text("x")
         (dep / ".lock").touch()
@@ -1334,8 +1348,8 @@ class HostTests(unittest.TestCase):
         for name in ("slot-1/npm", "slot-1/maven-repository"):
             self.assertTrue((dep / name).is_dir(), name)
             self.assertEqual(list((dep / name).iterdir()), [], name)
-        self.assertFalse((dep / "slot-1/other").exists())
-        self.assertFalse((dep / "pip").exists())
+        for gone in ("slot-1/other", "slot-1/.hidden-dir", ".hidden", "pip"):
+            self.assertFalse((dep / gone).exists(), gone)
         self.assertTrue((dep / ".lock").exists())
 
     def test_clear_cache_before_the_first_job(self):
