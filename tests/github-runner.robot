@@ -382,8 +382,11 @@ Check the cache is not cleared while a job runs
     Should Not Be True    ${result}[pruned_images]
     Should Be Equal    ${result}[caches][tool]    skipped
     Should Not Be Empty    ${result}[errors]
-    ${output}  ${rc} =    Module state    sh -c 'test -e "$(podman volume inspect -f "{{.Mountpoint}}" runner-cache)/still-writable"'
-    Should Be Equal As Integers    ${rc}  0    The cache of a running job was cleared
+    ${output}  ${rc} =    Module state    sh -c 'm="$(podman volume inspect -f "{{.Mountpoint}}" runner-cache)"; echo "$m"; ls -ld "$m" "$m"/* 2>&1'
+    Log    Volume seen from the node: ${output}
+    # Look from a container, as the jobs do
+    ${output}  ${rc} =    Module state    podman run --rm --userns=keep-id:uid=1000,gid=1000 --user=1000 --volume=runner-cache:/data:z --entrypoint /bin/sh ${runner_image} -c 'ls -la /data; test -e /data/still-writable'
+    Should Be Equal As Integers    ${rc}  0    The cache of a running job was cleared: ${output}
 
 Check two slots run jobs at the same time
     # The other settings and the saved PAT are kept
