@@ -14,6 +14,8 @@ ${INSTALL_TOKEN}    install-token-1
 ${ENCODED_JIT}      TEST-ENCODED-JIT-CONFIG
 ${DEFAULT_LABELS}   self-hosted,linux,x64,ns8
 ${APP_KEY_FILE}     ${CURDIR}/fixtures/test_app_key.pem
+# A release from before job slots, to test the upgrade from it
+${PREVIOUS_IMAGE}   ghcr.io/geniusdynamics/github-runner:1.1.0-testing.1
 ${CALLBACK_URL}     https://node.example.org/cluster-admin/apps/github-runner1/github-app-callback.html
 
 *** Keywords ***
@@ -117,6 +119,12 @@ Runner has completed jobs
     ${status} =    Run action    get-runner-status
     Should Be True    ${status}[jobs_total] >= ${count}    ${status}
     RETURN    ${status}
+
+Unit is active
+    [Arguments]    ${instance}    ${unit}
+    ${output}  ${rc} =    Execute Command    runagent -m ${instance} systemctl --user is-active ${unit}
+    ...    return_rc=True
+    Should Be Equal    ${output}    active    ${unit}
 
 *** Test Cases ***
 Check if github-runner is installed correctly and starts unconfigured
@@ -510,6 +518,51 @@ Check clone and restore hooks recreate 0600 ephemeral.env
     Should Be Equal As Integers    ${rc}  0
     ${mode}  ${rc} =    Module state    stat -c %a ephemeral.env
     Should Be Equal    ${mode}    600
+
+Check an instance of the previous release upgrades without new settings
+    ${output}  ${rc} =    Execute Command    add-module ${PREVIOUS_IMAGE} 1
+    ...    return_rc=True
+    Should Be Equal As Integers    ${rc}  0    ${output}
+    ${data} =    Evaluate    ${output}
+    ${old} =    Set Variable    ${data}[module_id]
+    ${payload} =    Evaluate    shlex.quote(json.dumps({"github_url": "${MOCK_URL}/owner/repo", "auth_mode": "pat", "github_pat": "good-pat", "runner_labels": "self-hosted,linux,upgrade", "cache_max_gb": 7}))    modules=json,shlex
+    ${output}  ${rc} =    Execute Command    api-cli run module/${old}/configure-module --data ${payload}
+    ...    return_rc=True
+    Should Be Equal As Integers    ${rc}  0    ${output}
+
+    ${update} =    Evaluate    shlex.quote(json.dumps({"module_url": "${IMAGE_URL}", "instances": ["${old}"], "force": True}))    modules=json,shlex
+    ${output}  ${rc} =    Execute Command    api-cli run update-module --data ${update}
+    ...    return_rc=True
+    Should Be Equal As Integers    ${rc}  0    ${output}
+
+    ${output}  ${rc} =    Execute Command    api-cli run module/${old}/get-configuration --data '{}'
+    ...    return_rc=True
+    Should Be Equal As Integers    ${rc}  0    ${output}
+    ${config} =    Evaluate    json.loads($output)    modules=json
+    Should Be Equal    ${config}[github_url]    ${MOCK_URL}/owner/repo
+    Should Be Equal    ${config}[runner_labels]    self-hosted,linux,upgrade
+    Should Be True    ${config}[has_pat]
+    Should Be Equal As Integers    ${config}[cache_max_gb]    7
+    Should Be Equal As Integers    ${config}[runner_slots]    1
+    Should Be True    ${config}[dependency_cache]
+    Should Be Equal As Integers    ${config}[dep_cache_max_gb]    30
+    Should Be Equal    ${config}[extra_packages]    ${EMPTY}
+    Should Be True    ${config}[service_active]
+    ${image}  ${rc} =    Execute Command    runagent -m ${old} printenv GITHUB_RUNNER_APP_IMAGE
+    ...    return_rc=True
+    Should Be Equal    ${image}    ${runner_image}
+    ${output}  ${rc} =    Execute Command    runagent -m ${old} systemctl --user is-enabled github-runner.service
+    ...    return_rc=True
+    Should Be Equal    ${output}    enabled
+
+    # The upgraded instance takes more slots like a new one
+    ${output}  ${rc} =    Execute Command    api-cli run module/${old}/configure-module --data '{"github_url":"${MOCK_URL}/owner/repo","auth_mode":"pat","runner_slots":2}'
+    ...    return_rc=True
+    Should Be Equal As Integers    ${rc}  0    ${output}
+    Wait Until Keyword Succeeds    30x    1s    Unit is active    ${old}    github-runner@2.service
+    ${rc} =    Execute Command    remove-module --no-preserve ${old}
+    ...    return_rc=True  return_stdout=False
+    Should Be Equal As Integers    ${rc}  0
 
 Check if github-runner is removed correctly
     ${rc} =    Execute Command    remove-module --no-preserve ${module_id}
