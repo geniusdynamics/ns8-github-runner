@@ -22,6 +22,16 @@
 
 DEPCACHE_DIR="${DEPCACHE_DIR:-/home/runner/.depcache}"
 
+# Directories in slot-N of the volume that are bind-mounted into the
+# container (DEPCACHE_BINDS in github_runner_conf.py). They must stay: a
+# waiting container has them mounted, and removing the directory makes writes
+# to its mount point fail with ENOENT. Only their contents may be removed.
+# Keep this list the same as DEPCACHE_BINDS.
+SLOT_BIND_DIRS=(
+    npm maven-repository maven-wrapper gradle-caches gradle-wrapper
+    cargo-registry cargo-git yarn yarn-berry node-gyp electron electron-builder
+)
+
 # A job holds a shared lock on this file while it runs (job-started.sh).
 # Removing cached files needs the exclusive lock.
 depcache_lock_file() {
@@ -81,34 +91,54 @@ prepare_android_sdk() {
     fi
 }
 
-# Remove whole tool directories, largest first, until the cache fits in
-# DEP_CACHE_MAX_GB (0: never), and give root-owned files back to the runner.
-# Removing single files would leave the indexes of the tools pointing at
-# nothing. Root in the container is needed for the read-only Go modules and
-# for files that jobs created with sudo; those would otherwise stop npm, pnpm
-# or pip for all later jobs.
-#
-# Runs under the exclusive lock only: a running job uses the cache.
-prune_dependency_cache() (
-    local max_gb="${DEP_CACHE_MAX_GB:-30}" max_kb=0 total_kb kb dir entry
-    local uid gid
-    local -a units=()
+# Give files owned by another user back to the runner. Root in the container
+# is needed for files that jobs created with sudo -E; a tool such as npm
+# refuses its cache when it finds them. Do not follow links (none are created
+# now, an older volume may have some) and stay on the volume's file system.
+repair_cache_ownership() {
+    local dir="$1" uid gid
+    [[ "${DEPENDENCY_CACHE:-true}" == "false" ]] && return 0
+    [[ -d "${dir}" ]] || return 0
     uid="$(id -u)"
     gid="$(id -g)"
+    if ! sudo -n find "${dir}" -xdev \
+        \( ! -uid "${uid}" -o ! -gid "${gid}" \) \
+        -exec chown -h "${uid}:${gid}" -- {} + 2>/dev/null; then
+        echo "WARNING: cannot repair the ownership of ${dir}" >&2
+    fi
+}
+
+is_slot_bind_dir() { # is_slot_bind_dir /path/slot-N/name
+    local path="$1" parent="${1%/*}" name bind
+    name="${path##*/}"
+    [[ "${parent##*/}" == slot-* ]] || return 1
+    for bind in "${SLOT_BIND_DIRS[@]}"; do
+        [[ "${name}" == "${bind}" ]] && return 0
+    done
+    return 1
+}
+
+# Remove whole tool directories, largest first, until the cache fits in
+# DEP_CACHE_MAX_GB (0: never), and repair ownership. Removing single files
+# would leave the indexes of the tools pointing at nothing. Root in the
+# container is needed for the read-only Go modules and files created with
+# sudo; those would otherwise stop npm, pnpm or pip for all later jobs.
+#
+# Pruning needs the exclusive lock, because a running job uses the cache.
+# Repairing ownership removes nothing: it covers the whole cache under the
+# lock, or only this slot's own directory when another slot holds the lock
+# (that job cannot use this slot's directory).
+prune_dependency_cache() (
+    local max_gb="${DEP_CACHE_MAX_GB:-30}" max_kb=0 total_kb kb dir entry slot
+    local -a units=()
+    slot="${RUNNER_SLOT:-1}"
 
     exec 9< "$(depcache_lock_file)" || return 0
-    # A job is running in one of the slots: leave it for a later start
-    flock -n -x 9 || return 0
-
-    if [[ "${DEPENDENCY_CACHE:-true}" != "false" ]]; then
-        # Do not follow links (none are created now, an older volume may have
-        # some) and stay on the volume's file system
-        if ! sudo -n find "${DEPCACHE_DIR}" -xdev \
-            \( ! -uid "${uid}" -o ! -gid "${gid}" \) \
-            -exec chown -h "${uid}:${gid}" -- {} + 2>/dev/null; then
-            echo "WARNING: cannot repair the ownership of the dependency cache" >&2
-        fi
+    if ! flock -n -x 9; then
+        repair_cache_ownership "${DEPCACHE_DIR}/slot-${slot}"
+        return 0
     fi
+    repair_cache_ownership "${DEPCACHE_DIR}"
 
     [[ "${max_gb}" =~ ^[0-9]+$ ]] && (( max_gb > 0 )) || return 0
     max_kb=$(( max_gb * 1024 * 1024 ))
@@ -135,9 +165,17 @@ prune_dependency_cache() (
         [[ "${kb}" =~ ^[0-9]+$ ]] || continue
         [[ "${dir}" == "${DEPCACHE_DIR}/"* ]] || continue
         (( total_kb > max_kb )) || break
-        echo "Removing ${dir} (${kb} KB)"
-        if sudo -n rm -rf -- "${dir}"; then
-            total_kb=$(( total_kb - kb ))
+        if is_slot_bind_dir "${dir}"; then
+            # Keep the directory: a waiting container has it bind-mounted
+            echo "Clearing ${dir} (${kb} KB)"
+            if sudo -n find "${dir}" -mindepth 1 -exec rm -rf -- {} +; then
+                total_kb=$(( total_kb - kb ))
+            fi
+        else
+            echo "Removing ${dir} (${kb} KB)"
+            if sudo -n rm -rf -- "${dir}"; then
+                total_kb=$(( total_kb - kb ))
+            fi
         fi
     done < <(sudo -n du -0 -sk -- "${units[@]}" 2>/dev/null | sort -z -rn)
 )

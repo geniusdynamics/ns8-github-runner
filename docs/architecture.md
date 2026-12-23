@@ -189,9 +189,13 @@ slots, because they share the kernel and the file system.
   job that starts while they work waits in the hook.
 
 An idle runner holds no lock, so maintenance is not blocked by the other slots
-waiting for work. Under the exclusive lock, pruning also returns files owned
-by another user (created by a job with `sudo -E`) to the runner, so one job
-cannot break the cache for the later ones.
+waiting for work. Ownership repair returns files created by a job with
+`sudo -E` to the runner: the slot's own directory is repaired at every start,
+also while another slot holds the shared lock, and the whole cache under the
+exclusive lock when no job runs. Pruning keeps the directories inside `slot-N`
+that are bind-mounted into containers (it empties them), and `clear-cache` does
+the same, so a container that is already waiting for a job keeps a valid mount
+point and its next job can write to the emptied cache.
 
 `get-configuration` measures the volumes and `clear-cache` empties them from a
 container of the app image as root of the user namespace, which also removes

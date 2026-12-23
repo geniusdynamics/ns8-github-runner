@@ -27,11 +27,35 @@ LOCK_BUSY = 75
 CLEAR_TIMEOUT = 600
 
 # Called with the directories to clear. PREPARE differs per environment.
-CLEAR = """for d in "$@"; do
+# The dependency cache keeps the directories that the waiting runner
+# containers have bind-mounted, and empties their contents: removing a
+# directory a container has mounted makes writes to its mount point fail.
+# Other tools have no such mounts and are removed whole.
+BIND_NAMES = "|".join(source for source, _target in conf.DEPCACHE_BINDS)
+CLEAR = """depcache="$1"; shift
+for d in "$@"; do
     PREPARE
-    if find "$d" -mindepth 1 -maxdepth 1 ! -name .lock -exec rm -rf -- {} +
-    then echo "cleared $d"; else echo "failed $d"; fi
-done"""
+    ok=1
+    if [ "$d" = "$depcache" ]; then
+        for entry in "$d"/*; do
+            [ -e "$entry" ] || continue
+            case "${entry##*/}" in
+                slot-*)
+                    for sub in "$entry"/*; do
+                        [ -e "$sub" ] || continue
+                        case "${sub##*/}" in
+                            %s) find "$sub" -mindepth 1 -exec rm -rf -- {} + || ok=0 ;;
+                            *) rm -rf -- "$sub" || ok=0 ;;
+                        esac
+                    done ;;
+                *) rm -rf -- "$entry" || ok=0 ;;
+            esac
+        done
+    elif ! find "$d" -mindepth 1 -maxdepth 1 ! -name .lock -exec rm -rf -- {} +; then
+        ok=0
+    fi
+    if [ "$ok" = 1 ]; then echo "cleared $d"; else echo "failed $d"; fi
+done""" % BIND_NAMES
 
 _ = json.load(sys.stdin)
 base = conf.state_dir()
@@ -82,15 +106,17 @@ def clear_with_container(volumes):
     name = container_name()
     command = conf.cache_container_args(image, mounts, name) + [script, "sh"]
     command += lock_command("/data/" + conf.DEP_VOLUME)
-    command += ["sh", "-c", CLEAR.replace("PREPARE", ":"), "sh"]
-    return conf.run_cache_container(command + ["/data/" + vol for vol in volumes], name, CLEAR_TIMEOUT)
+    command += ["sh", "-c", CLEAR.replace("PREPARE", ":"), "sh", "/data/" + conf.DEP_VOLUME]
+    return conf.run_cache_container(
+        command + ["/data/" + vol for vol in volumes], name, CLEAR_TIMEOUT)
 
 
 def clear_with_unshare(volumes):
     command = ["podman", "unshare"]
     if conf.DEP_VOLUME in volumes:
         command += lock_command(volumes[conf.DEP_VOLUME])
-    command += ["sh", "-c", CLEAR.replace("PREPARE", 'chmod -R u+w "$d"'), "sh"]
+    command += ["sh", "-c", CLEAR.replace("PREPARE", 'chmod -R u+w "$d"'), "sh",
+                volumes.get(conf.DEP_VOLUME, "/nonexistent-depcache")]
     return run(command + list(volumes.values()), CLEAR_TIMEOUT)
 
 

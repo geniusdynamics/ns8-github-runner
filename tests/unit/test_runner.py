@@ -1213,6 +1213,28 @@ class HostTests(unittest.TestCase):
         self.assertTrue(all((v / "sub" / "file").exists() for v in self.volumes.iterdir()))
         self.assertFalse(any(c.startswith(("image prune", "volume rm")) for c in self.log("podman")))
 
+    def test_clear_cache_keeps_bind_mount_directories(self):
+        self.slot(1, "idle")
+        dep = self.volumes / "runner-depcache"
+        for name in ("slot-1/npm", "slot-1/maven-repository", "slot-2/gradle-caches"):
+            (dep / name / "old").mkdir(parents=True)
+            (dep / name / "old" / "file").write_text("x")
+        (dep / "slot-1/other").mkdir(parents=True)
+        (dep / "slot-1/other/file").write_text("x")
+        (dep / "pip").mkdir(parents=True)
+        (dep / "pip/file").write_text("x")
+        (dep / ".lock").touch()
+        self.volume("runner-cache")
+        result = self.action("clear-cache")
+        self.assertIn("runner-depcache", result["cleared_volumes"])
+        self.assertEqual(result["errors"], [])
+        for name in ("slot-1/npm", "slot-1/maven-repository", "slot-2/gradle-caches"):
+            self.assertTrue((dep / name).is_dir(), name)
+            self.assertEqual(list((dep / name).iterdir()), [], name)
+        self.assertFalse((dep / "slot-1/other").exists())
+        self.assertFalse((dep / "pip").exists())
+        self.assertTrue((dep / ".lock").exists())
+
     def test_clear_cache_uses_a_named_container(self):
         self.volume("runner-cache")
         self.slot(1, "idle")
@@ -1293,6 +1315,28 @@ class HostTests(unittest.TestCase):
             self.assertEqual([p for v in self.volumes.iterdir() for p in v.iterdir()], [lock])
             for path in self.volumes.iterdir():
                 subprocess.run(["rm", "-rf", str(path)], check=True)
+
+    def test_unshare_fallback_keeps_bind_mount_directories(self):
+        self.slot(1, "idle")
+        (self.root / "no-image").touch()
+        dep = self.volumes / "runner-depcache"
+        for name in ("slot-1/npm", "slot-1/maven-repository"):
+            (dep / name / "old").mkdir(parents=True)
+            (dep / name / "old/file").write_text("x")
+        (dep / "slot-1/other").mkdir(parents=True)
+        (dep / "slot-1/other/file").write_text("x")
+        (dep / "pip").mkdir(parents=True)
+        (dep / "pip/file").write_text("x")
+        (dep / ".lock").touch()
+        result = self.action("clear-cache")
+        self.assertIn("runner-depcache", result["cleared_volumes"])
+        self.assertEqual(result["errors"], [])
+        for name in ("slot-1/npm", "slot-1/maven-repository"):
+            self.assertTrue((dep / name).is_dir(), name)
+            self.assertEqual(list((dep / name).iterdir()), [], name)
+        self.assertFalse((dep / "slot-1/other").exists())
+        self.assertFalse((dep / "pip").exists())
+        self.assertTrue((dep / ".lock").exists())
 
     def test_clear_cache_before_the_first_job(self):
         result = self.action("clear-cache")

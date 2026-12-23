@@ -163,6 +163,59 @@ PYDU
             self.assertEqual(proc.returncode, 0, proc.stdout)
             self.assertTrue(kept.exists(), limit)
 
+    def test_prune_keeps_bind_mount_directories_and_empties_them(self):
+        # A waiting container has these directories bind-mounted
+        size = 2 * 1024 * 1024 + 1
+        for name in ("slot-1/npm", "slot-1/maven-repository", "slot-1/gradle-caches"):
+            (self.cache / name / "deep").mkdir(parents=True)
+            (self.cache / name / "deep" / "blob").write_bytes(b"x" * size)
+        (self.cache / "slot-1/other").mkdir()
+        (self.cache / "slot-1/other/blob").write_bytes(b"x" * size)
+        (self.cache / "pip").mkdir()
+        (self.cache / "pip/blob").write_bytes(b"x" * size)
+        self.fake_du()
+        proc = self.run_bash("prune_dependency_cache", DEP_CACHE_MAX_GB="1")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("Clearing %s/slot-1/npm" % self.cache, proc.stdout)
+        for name in ("slot-1/npm", "slot-1/maven-repository", "slot-1/gradle-caches"):
+            self.assertTrue((self.cache / name).is_dir(), name)
+            self.assertEqual(list((self.cache / name).iterdir()), [], name)
+        self.assertFalse((self.cache / "slot-1/other").exists())
+        self.assertFalse((self.cache / "pip").exists())
+
+    def test_bind_dir_list_matches_the_module(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "conf", ROOT / "imageroot" / "pypkg" / "github_runner_conf.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        listed = re.search(r"SLOT_BIND_DIRS=\((.*?)\n\)", CACHES.read_text(), re.S).group(1).split()
+        self.assertEqual(listed, [source for source, _target in module.DEPCACHE_BINDS])
+
+    def test_slot_ownership_is_repaired_while_another_job_holds_the_lock(self):
+        self.cache.mkdir(exist_ok=True)
+        lock = self.cache / ".lock"
+        lock.touch()
+        slot2 = self.cache / "slot-2"
+        (slot2 / "npm").mkdir(parents=True)
+        self.fake("sudo", """
+[ "$1" = -n ] && shift
+printf '%%s\\n' "$*" >> "%s"
+if [ "$1" = find ]; then exit 0; fi
+exec "$@"
+""" % self.calls)
+        holder = os.open(str(lock), os.O_RDONLY)
+        fcntl.flock(holder, fcntl.LOCK_SH)
+        try:
+            proc = self.run_bash("prune_dependency_cache", RUNNER_SLOT="2", DEP_CACHE_MAX_GB="1")
+        finally:
+            os.close(holder)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        logged = self.calls.read_text()
+        self.assertIn("find %s -xdev" % slot2, logged)
+        self.assertNotIn("find %s -xdev" % self.cache + " !", logged)
+        self.assertNotIn("du ", logged)
+
     def test_root_owned_cache_files_are_given_back_under_the_lock(self):
         self.fake("sudo", """
 [ "$1" = -n ] && shift

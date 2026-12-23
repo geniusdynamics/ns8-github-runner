@@ -447,10 +447,11 @@ off (`dependency_cache`) to give every job empty caches again.
 
 Before a runner starts, the dependency cache is pruned when it is larger than `dep_cache_max_gb`: whole
 tool directories are removed, largest first, until it fits. It is never pruned while a job runs, so with
-several busy slots it can be over the limit for a while. `0` turns pruning off. At the same start, files
-in the dependency cache that belong to another user (a job that ran a tool with `sudo -E`) are given back
-to the runner, when no job is running. The BuildKit cache of a slot is emptied before a job when it
-exceeds `cache_max_gb`.
+several busy slots it can be over the limit for a while. `0` turns pruning off. At every start, files in the slot's own cache directory that belong to another
+user (a job that ran a tool with `sudo -E`) are given back to the runner. When no job is running, the same
+repair covers all slots and the shared directories; while another slot runs a job, shared root-owned files
+are repaired at the next idle start. The BuildKit cache of a slot is emptied before a job when it exceeds
+`cache_max_gb`. Pruning empties a bind-mounted cache directory instead of removing it.
 
 The Settings page shows the size of the three caches. Clear them all and remove dangling container images
 of this module user with the **Clear cache** button or:
@@ -461,10 +462,10 @@ api-cli run module/github-runner1/clear-cache --data '{}'
 
 **Clear cache does nothing while a job runs** in any slot: it returns `"job_running": true` and an error
 message. Run it again when the runner is idle. The result reports the `tool`, `dependency` and `build`
-caches separately. Tagged base images and the runner app image stay cached for fast restarts. A runner
-container that is already waiting for a job keeps its bind mounts: its next job works, but writes to a
-cache directory that was cleared while it waited stay in that container. New runners bind the fresh
-directories.
+caches separately. Tagged base images and the runner app image stay cached for fast restarts. Clearing
+keeps the per-slot directories that waiting runner containers have bind-mounted and only empties their
+contents (other cache directories are removed and recreated when needed), so a waiting runner's next job
+works and its writes go to the emptied cache.
 
 ## Security
 

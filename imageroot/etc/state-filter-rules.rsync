@@ -1,3 +1,7 @@
+#
+# Copyright (C) 2026 Genius Dynamics
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # ns8-github-runner rsync filter rules for clone and move (transfer-state)
 # Syntax: rsync --filter rules, relative to /srv of the transfer container.
 #
