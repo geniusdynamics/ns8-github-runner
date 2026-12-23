@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+
+#
+# Copyright (C) 2026 Genius Dynamics
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+"""Tests of the shell code of the runner container (container/).
+
+The functions run on the host with a temporary HOME and cache directory. sudo,
+apt-get and apt-cache are replaced by small scripts on PATH.
+"""
+
+import fcntl
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+CACHES = ROOT / "container" / "caches.sh"
+HOOK = ROOT / "container" / "job-started.sh"
+
+
+def exclusive_lock(path):
+    """Take the exclusive lock without waiting; return the descriptor or None."""
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+@unittest.skipUnless(shutil.which("flock"), "flock is not installed")
+class ContainerScriptTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.home = base / "home"
+        self.cache = base / "cache"
+        self.bin = base / "bin"
+        for path in (self.home, self.cache, self.bin):
+            path.mkdir()
+        self.calls = base / "calls"
+        # The hook and its library lie side by side, as in the image
+        (base / "lib").mkdir()
+        for script in (CACHES, HOOK):
+            shutil.copy(script, base / "lib" / script.name)
+        self.fake("sudo", '[ "$1" = -n ] && shift\nexec "$@"\n')
+        self.fake("apt-get", 'echo "apt-get $*" >> "%s"\n' % self.calls)
+        self.fake("apt-cache", 'case "$2" in cowsay|libfoo2) echo "$2" ;; lib.foo) echo libxfoo ;; esac\n')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def fake(self, name, body):
+        path = self.bin / name
+        path.write_text("#!/bin/bash\n" + body)
+        path.chmod(0o755)
+
+    def run_bash(self, script, **env):
+        environment = {
+            "PATH": "%s:%s" % (self.bin, os.environ["PATH"]),
+            "HOME": str(self.home),
+            "DEPCACHE_DIR": str(self.cache),
+        }
+        environment.update(env)
+        return subprocess.run(
+            ["bash", "-c", "set -euo pipefail\nsource %s\n%s" % (CACHES, script)],
+            env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60,
+        )
+
+    def fill(self, name, megabytes):
+        path = self.cache / name
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "blob").write_bytes(os.urandom(1024) * 1024 * megabytes)
+        return path
+
+    def environment_of(self, **env):
+        proc = self.run_bash("setup_dependency_caches\nenv -0", **env)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        return dict(item.split("=", 1) for item in proc.stdout.split("\0") if "=" in item)
+
+    def test_tools_use_the_cache(self):
+        env = self.environment_of(RUNNER_SLOT="2")
+        shared, slot = str(self.cache), str(self.cache / "slot-2")
+        for name in ("npm_config_cache", "PIP_CACHE_DIR", "UV_CACHE_DIR", "GOMODCACHE", "GOCACHE",
+                     "COREPACK_HOME", "PLAYWRIGHT_BROWSERS_PATH"):
+            self.assertTrue(env[name].startswith(shared + "/"), name)
+            self.assertNotIn("/slot-", env[name], name)
+        for name in ("PUPPETEER_CACHE_DIR", "CYPRESS_CACHE_FOLDER", "NUGET_PACKAGES"):
+            self.assertTrue(env[name].startswith(slot + "/"), name)
+        self.assertEqual(env["PLAYWRIGHT_SKIP_BROWSER_GC"], "1")
+        self.assertIn("%s/pnpm-store" % shared, (self.home / ".config/pnpm/rc").read_text())
+        self.assertIn("%s/pnpm-store" % shared, (self.home / ".config/pnpm/config.yaml").read_text())
+        # Tools whose locks do not reach another container get a directory per slot
+        for link, target in ((".gradle/caches", "gradle/caches"), (".m2/repository", "maven"),
+                             (".cargo/registry", "cargo/registry"), (".cache/yarn", "yarn")):
+            path = self.home / link
+            self.assertTrue(path.is_symlink(), link)
+            self.assertEqual(os.readlink(path), "%s/%s" % (slot, target))
+        # Settings and credentials next to them stay in the container
+        for parent in (".gradle", ".m2", ".cargo"):
+            self.assertFalse((self.home / parent).is_symlink(), parent)
+
+    def test_slots_do_not_share_the_directories_of_unsafe_tools(self):
+        first = self.environment_of(RUNNER_SLOT="1")
+        other = self.environment_of(RUNNER_SLOT="2")
+        self.assertEqual(first["npm_config_cache"], other["npm_config_cache"])
+        self.assertNotEqual(first["PUPPETEER_CACHE_DIR"], other["PUPPETEER_CACHE_DIR"])
+
+    def test_disabled(self):
+        env = self.environment_of(DEPENDENCY_CACHE="false")
+        self.assertNotIn("npm_config_cache", env)
+        self.assertNotIn("PLAYWRIGHT_BROWSERS_PATH", env)
+        self.assertFalse((self.home / ".gradle").exists())
+
+    def test_prune_removes_the_largest_tools_first(self):
+        small = self.fill("pip", 1)
+        big = self.fill("slot-2/maven", 3)
+        # The limit is given in GB: let du report a thousand times more
+        self.fake("du", '/usr/bin/du "$@" | awk -F"\\t" \'{printf "%d\\t%s\\n", $1 * 1000, $2}\'\n')
+        proc = self.run_bash("prune_dependency_cache", DEP_CACHE_MAX_GB="2")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertFalse(big.exists(), proc.stdout)
+        self.assertTrue(small.exists(), proc.stdout)
+        self.assertTrue((self.cache / ".lock").exists())
+
+    def test_prune_disabled_and_below_limit(self):
+        kept = self.fill("npm", 2)
+        for limit in ("0", "30", "nonsense"):
+            proc = self.run_bash("prune_dependency_cache", DEP_CACHE_MAX_GB=limit)
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            self.assertTrue(kept.exists(), limit)
+
+    def test_job_start_restores_a_cache_emptied_while_the_runner_waited(self):
+        tools = Path(self.tmp.name) / "tool"
+        self.environment_of(RUNNER_SLOT="2")
+        link = self.home / ".gradle/caches"
+        shutil.rmtree(self.cache / "slot-2")
+        self.assertTrue(link.is_symlink())
+        self.assertFalse(link.exists())
+        (self.cache / ".lock").touch()
+        self.fake("setsid", "exit 0\n")
+        hook = subprocess.run(
+            ["bash", str(Path(self.tmp.name) / "lib" / "job-started.sh")],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+            env={"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "HOME": str(self.home),
+                 "DEPCACHE_DIR": str(self.cache), "RUNNER_TOOL_CACHE": str(tools)},
+        )
+        self.assertEqual(hook.returncode, 0, hook.stdout)
+        self.assertTrue(link.is_dir(), hook.stdout)
+        self.assertTrue((tools / "android-sdk/cmdline-tools/latest/bin/sdkmanager").is_symlink())
+
+    def test_job_lock_stops_pruning(self):
+        kept = self.fill("npm", 3)
+        lock = self.cache / ".lock"
+        lock.touch()
+        self.fake("du", '/usr/bin/du "$@" | awk -F"\\t" \'{printf "%d\\t%s\\n", $1 * 1000, $2}\'\n')
+        # A sleeper of its own session, to stop it by name afterwards
+        self.fake("setsid", 'echo $$ > "%s/holder"\nexec "$@"\n' % self.tmp.name)
+        start = time.monotonic()
+        hook = subprocess.run(
+            ["bash", str(HOOK)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+            env={"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "DEPCACHE_DIR": str(self.cache),
+                 "HOME": str(self.home), "RUNNER_TOOL_CACHE": str(Path(self.tmp.name) / "tool")},
+        )
+        # The hook returns at once and leaves the lock held
+        self.assertEqual(hook.returncode, 0, hook.stdout)
+        self.assertLess(time.monotonic() - start, 10)
+        holder_file = Path(self.tmp.name) / "holder"
+        for _ in range(100):
+            if holder_file.exists() and holder_file.read_text().strip():
+                break
+            time.sleep(0.05)
+        holder = int(holder_file.read_text())
+        try:
+            self.assertIsNone(exclusive_lock(lock))
+            proc = self.run_bash("prune_dependency_cache", DEP_CACHE_MAX_GB="1")
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            self.assertTrue(kept.exists(), proc.stdout)
+        finally:
+            os.kill(holder, signal.SIGKILL)
+        for _ in range(100):
+            fd = exclusive_lock(lock)
+            if fd is not None:
+                os.close(fd)
+                break
+            time.sleep(0.05)
+        self.run_bash("prune_dependency_cache", DEP_CACHE_MAX_GB="1")
+        self.assertFalse(kept.exists())
+
+    def test_hook_never_fails_without_a_lock_file(self):
+        proc = subprocess.run(
+            ["bash", str(HOOK)], timeout=30,
+            env={"PATH": os.environ["PATH"], "DEPCACHE_DIR": str(self.cache)},
+        )
+        self.assertEqual(proc.returncode, 0)
+
+    def test_extra_packages(self):
+        proc = self.run_bash("install_extra_packages", EXTRA_PACKAGES="cowsay libfoo2")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        calls = self.calls.read_text().splitlines()
+        self.assertEqual(calls[0], "apt-get -q update")
+        self.assertTrue(calls[1].endswith("-- cowsay libfoo2"), calls[1])
+        self.assertIn("--no-install-recommends", calls[1])
+
+    def test_no_extra_packages(self):
+        proc = self.run_bash("install_extra_packages", EXTRA_PACKAGES="")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertFalse(self.calls.exists())
+
+    def test_bad_extra_packages(self):
+        for bad in ("-o", "sudo-", "a/b", "pkg=1.0", "x:arm64", "foo;id", "$(id)", "UPPER", "a"):
+            proc = self.run_bash("install_extra_packages", EXTRA_PACKAGES="cowsay " + bad)
+            self.assertNotEqual(proc.returncode, 0, bad)
+            self.assertFalse(self.calls.exists(), bad)
+        # A name that apt would read as a pattern is not a package
+        for unknown in ("lib.foo", "nothere"):
+            proc = self.run_bash("install_extra_packages", EXTRA_PACKAGES=unknown)
+            self.assertNotEqual(proc.returncode, 0, unknown)
+            self.assertIn("unknown extra package", proc.stdout)
+            self.assertNotIn("install", self.calls.read_text())
+
+    def test_names_are_validated_like_in_the_module(self):
+        """The container and the module must accept the same package names."""
+        expression = r"^[a-z0-9][a-z0-9+.-]{0,62}[a-z0-9+]$"
+        self.assertIn(expression, CACHES.read_text())
+        module = (ROOT / "imageroot" / "pypkg" / "github_runner_conf.py").read_text()
+        self.assertTrue(expression.strip("^$") in module, "the module validates package names differently")
+        self.assertTrue(re.match(expression, "g++"))
+        self.assertTrue(re.match(expression, "libstdc++6"))
+
+
+class ImageTests(unittest.TestCase):
+    def test_scripts_are_part_of_the_image(self):
+        containerfile = (ROOT / "container" / "Containerfile").read_text()
+        for name in ("entrypoint.sh", "caches.sh", "job-started.sh"):
+            self.assertRegex(containerfile, r"COPY [^\n]*%s /usr/local/" % re.escape(name))
+        # A missing mount point would be created owned by root
+        self.assertRegex(containerfile, r"mkdir -p [^\n]*\.depcache")
+
+
+if __name__ == "__main__":
+    unittest.main()
