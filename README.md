@@ -2,8 +2,9 @@
 
 Ephemeral, rootless **GitHub Actions runner** for [NethServer 8](https://github.com/NethServer/ns8-core).
 
-Each NS8 module instance runs under its own Linux user with its own rootless Podman storage and its own
-runner. Multiple instances can be installed on the same node or spread over worker nodes to run jobs in parallel.
+Each NS8 module instance runs under its own Linux user with its own rootless Podman storage. One instance
+runs up to eight jobs at the same time, and more instances can be installed on the same node or spread
+over worker nodes.
 
 ## Features
 
@@ -18,13 +19,16 @@ runner. Multiple instances can be installed on the same node or spread over work
 - **Rootless isolation**: no Docker daemon, no root, no privileged container; one dedicated
   module user per runner instance.
 - **Dual authentication**: GitHub App or fine-grained personal access token.
-- **Multi-instance and multi-node**: install or clone the module to add parallel runners.
+- **Parallel job slots**: one instance runs 1 to 8 jobs at once, each in its own container with its own
+  registration. Install or clone the module for other targets or nodes.
 - **Optional rootless Podman socket**: expose the module user's `podman.sock` as
   `/var/run/docker.sock` so workflows can use the Docker CLI and BuildKit for image builds.
   Off by default; see the security section before enabling it.
-- **Persistent local caches**: the tool cache and BuildKit layer cache survive ephemeral
-  containers, are excluded from NS8 backups, and are visible (and purgeable) from the UI.
-- **Per-instance resource limits**: CPU, memory, `/dev/shm` size and BuildKit cache size.
+- **Persistent local caches**: package manager downloads, language build caches, Playwright browsers,
+  the tool cache and the BuildKit cache survive ephemeral containers, are excluded from NS8 backups,
+  and are visible (and purgeable) from the UI. No workflow change is needed.
+- **Extra packages**: name the Debian packages that every job needs.
+- **Resource limits per job**: CPU, memory and `/dev/shm` size; size limits for the caches.
 - **No exposed ports**: the runner only makes outbound HTTPS connections. Traefik, firewall
   openings and certificates are not needed.
 - **Secrets never reach Redis**: the PAT / GitHub App key live only in a 0600 file; the UI receives
@@ -42,7 +46,16 @@ runner. Multiple instances can be installed on the same node or spread over work
 The runner application is pinned in the module image (`actions/runner` **2.339.1**, Ubuntu 24.04
 base). Jobs find the usual tools: git, git-lfs, a C/C++ toolchain, Python 3, jq, rsync, the GitHub
 CLI, `buildah`, `podman` and `skopeo`, Java 17, the Android SDK manager, the Docker CLI with Buildx and
-Compose, and passwordless `sudo` to install more with `apt-get`.
+Compose, and passwordless `sudo` to install more with `apt-get`. They also find:
+
+- database clients: `psql`, `pg_dump`, `createdb` and `dropdb` (PostgreSQL 16, with `libpq-dev`),
+  `mariadb` / `mysql`, `redis-cli` and `sqlite3`;
+- `pkg-config`, `python3-dev` and `python3 -m venv`;
+- the fonts, `xvfb` and the libraries that headless Chromium needs for Playwright and Puppeteer. The
+  browser itself is not in the image (Ubuntu ships it as a snap only): the first
+  `npx playwright install chromium` downloads it into the persistent cache.
+
+The image records its packages in `/usr/local/share/ns8-runner-packages.txt`.
 It is not a copy of the GitHub-hosted image: languages come from actions such as `setup-node`, whose
 downloads stay in the tool cache. GitHub stops accepting old runner versions after some months, so
 keep the module updated. The module image declares the app image in
@@ -51,7 +64,8 @@ keep the module updated. The module image declares the app image in
 ## Install
 
 From the NS8 Software Center search for **GitHub Runner**, click **Install** and select the target
-node. Repeat **Install** (or clone an existing instance) to add parallel runners.
+node. To run several jobs at once, raise **Parallel job slots** in Settings; install the module again (or
+clone it) for another repository, organization or node.
 
 From the CLI:
 
@@ -109,8 +123,9 @@ Open the instance **Settings** and fill in:
   is `self-hosted,linux,x64,ns8`, so a workflow can use
   `runs-on: [self-hosted, linux, ns8]`.
 - **Runner name** (optional): base name; a unique suffix is appended for every ephemeral job.
-- **Resource limits**, **runner group ID**, **BuildKit cache size** and optional **Podman socket**
-  under **Resource limits and advanced options**.
+- **Parallel job slots** (`runner_slots`, 1 to 8, default 1).
+- **Resource limits**, **runner group ID**, **cache sizes**, **dependency cache**, **extra packages**
+  and optional **Podman socket** under **Resource limits and advanced options**.
 
 Save writes the settings and restarts the runner; a job in progress is cancelled. The status box at
 the top of the page then shows whether the runner has connected, and the reason when it has not.
@@ -131,9 +146,15 @@ api-cli run module/github-runner1/configure-module --data '{
   "job_cpu_limit": "2",
   "job_memory_limit": "4g",
   "shm_size_mb": 512,
-  "cache_max_gb": 15
+  "cache_max_gb": 15,
+  "runner_slots": 2,
+  "dependency_cache": true,
+  "dep_cache_max_gb": 30,
+  "extra_packages": "cmake, libvips-dev"
 }'
 ```
+
+Fields that you leave out keep their saved value.
 
 GitHub App with an organization target:
 
@@ -167,6 +188,24 @@ api-cli run module/github-runner1/check-connection --data '{}'
 Secret values are never returned. The PAT and private key are reported only as
 `has_pat` / `has_private_key`.
 
+## Parallel job slots
+
+Each slot is a runner of its own: its own registration on GitHub, container, systemd unit and status.
+Slot 1 is `github-runner.service`; slots 2 to 8 are `github-runner@2.service` to `github-runner@8.service`.
+All slots have the same labels, so GitHub gives a queued job to whichever is free.
+
+- **Size the node for all slots.** The CPU and memory limits apply to each job: two slots with 4 GB need
+  8 GB plus what the node itself uses. `/dev/shm` counts towards the memory of a job.
+- Each slot has its own tool cache and BuildKit cache (`runner-cache-N`, `runner-buildcache-N`), so a new
+  slot starts cold and uses its own disk space. Downloads of npm, pnpm, pip, uv, Go, Corepack and
+  Playwright are shared.
+- Lowering the number stops the slots above it and cancels their jobs. Their caches stay until the next
+  **Clear cache**.
+- Saving the settings restarts all slots and cancels their jobs.
+- Jobs that use the exposed Podman socket share one Podman daemon: give containers, networks and published
+  ports names that include `${{ runner.name }}`, or two jobs collide.
+- Only the volumes of slot 1 and the dependency cache can be placed on an additional disk at install time.
+
 ## Use in a workflow
 
 The default labels are `self-hosted,linux,x64,ns8`:
@@ -185,6 +224,72 @@ jobs:
       - run: make test
 ```
 
+### Node.js with `npm ci`
+
+`npm` already keeps its cache on the persistent volume. Do not use the `cache:` option of
+`actions/setup-node`: it downloads the cache from GitHub and uploads it again, which is slower than the
+copy on the node.
+
+```yaml
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --prefer-offline --no-audit --no-fund
+      - run: npm test
+```
+
+The first run downloads every package; the next runs, also in other repositories of the same runner, take
+them from the node. pnpm and Yarn work the same way. `setup-pnpm`, `setup-python`, `setup-go` and
+`setup-java` have similar cache options: turn them off too. For Go this matters, because unpacking a
+GitHub cache over the existing read-only module cache fails with many `File exists` errors:
+
+```yaml
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+```
+
+### Playwright
+
+```yaml
+      - run: npm ci --prefer-offline
+      - run: npx playwright install chromium
+      - run: npx playwright test
+```
+
+`playwright install` downloads a browser once per Playwright version; later jobs find it and return at
+once. `--with-deps` is not needed for Chromium. For Firefox or WebKit add `--with-deps`, or name their
+libraries under **Extra packages** so that they are not installed during the job. Browsers of other
+Playwright versions are kept (`PLAYWRIGHT_SKIP_BROWSER_GC=1`) until the cache is pruned or cleared.
+
+### A PostgreSQL service in a job
+
+`services:` is not supported (see [Limits](#limits)). Start the database with `podman` inside the job and
+use `--network host`: it then listens on `127.0.0.1` of the job, without publishing ports. Two jobs in two
+slots can both use port 5432, because each job has its own network.
+
+```yaml
+      - name: Start PostgreSQL
+        run: |
+          podman run -d --name pg --network host \
+            -e POSTGRES_PASSWORD=ci docker.io/library/postgres:16-alpine
+          until pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done
+      - run: createdb app_test && ./run-tests.sh
+        env:
+          PGHOST: 127.0.0.1
+          PGUSER: postgres
+          PGPASSWORD: ci
+```
+
+The database and its image are deleted with the job, so the image is pulled each time. The included
+client tools are version 16; for a newer server run `pg_dump` inside its container.
+
+With the **Podman socket** exposed, `docker run` starts the container next to the job, not inside it. A
+published port (`-p 5432:5432`) is then **not** reachable at `127.0.0.1` from the job. Use the recipe
+above for services; keep the socket for image builds.
+
 ### Container images
 
 `buildah`, `podman build`, `podman run` and `skopeo` work in every job, without the Podman socket and
@@ -201,10 +306,14 @@ without extra privileges. The `build-images.sh` script of an NS8 module runs as 
 They run inside the job container and their images are deleted with it, so each job pulls its base
 images again. Containers started by a job share its network: ports need no publishing.
 
-### Docker commands
+**Keep the default storage.** Do not pass `--root` (or set `graphroot`) to a directory such as
+`$HOME/ci-images`: the file system of the job container is an overlay, and Podman cannot put another
+overlay on it. The default storage is a volume made for this.
 
-The node has no Docker engine. To use the `docker` command with the Podman of the module user, enable
-**Expose rootless Podman socket to jobs**. `docker build`,
+### Image builds with warm layers
+
+To keep base images and layers between jobs, build on the node: enable **Expose rootless Podman socket to
+jobs** (read [Security](#security) first). The node has no Docker engine, but `docker build`,
 `docker compose build` and `docker buildx build` then work as they do with Docker:
 
 ```yaml
@@ -217,7 +326,13 @@ The node has no Docker engine. To use the `docker` command with the Podman of th
 ```
 
 Podman has no built-in BuildKit, so the runner keeps a builder container (`buildx_buildkit_ns8-builder0`)
-in the storage of the module user. It stays up between jobs and holds the layer cache.
+in the storage of the module user. It stays up between jobs, holds the layer cache and serves all slots.
+
+A build can also export its cache to `/home/runner/.buildx-cache`
+(`--cache-to type=local,dest=/home/runner/.buildx-cache`), a volume of the slot.
+
+Without the socket, the only layer cache that outlives a job is one in a registry
+(`buildah build --layers --cache-to … --cache-from …`).
 
 ### Android apps
 
@@ -246,11 +361,12 @@ cannot see it. Virtual machines (KVM) are not available either.
 
 ## Ephemeral lifecycle
 
-`github-runner.service` runs a supervisor (`run-runner.py`), which repeats this cycle:
+The unit of each slot runs a supervisor (`run-runner.py`), which repeats this cycle:
 
 1. It authenticates (GitHub App or PAT), registers a **single-use** runner, and writes its
    configuration to `state/ephemeral.env` with mode 0600.
-2. It starts the app image with `--jitconfig` and follows the console of the runner: connected,
+2. It starts the app image, which installs the extra packages, if any, and then the runner with
+   `--jitconfig`. The supervisor follows the console of the runner: connected,
    running a job, job completed. The file is emptied as soon as the runner has connected.
 3. The runner accepts one job and exits; the container is removed (`--rm`).
 4. The next cycle starts at once after a job, or after a pause of 10 seconds to 5 minutes when
@@ -274,31 +390,67 @@ to an empty 0600 file before each GitHub request, so a failed start cannot reuse
 | `state/last-error`, `state/jit-status.json` | last error / last registration | **not included** (transient) |
 | `runner-cache` volume | tool cache (`/home/runner/_work/_tool`) | **not included** (cache) |
 | `runner-buildcache` volume | BuildKit cache (`/home/runner/.buildx-cache`) | **not included** (cache) |
+| `runner-depcache` volume | dependency caches (`/home/runner/.depcache`) | **not included** (cache) |
+
+Slot `N` above 1 has its own `ephemeral-N.env`, `runner-status-N.json`, `last-error-N`,
+`jit-status-N.json`, `runner-cache-N` and `runner-buildcache-N`, with the same rules.
 
 A clone or a restored instance starts without the transient files of its source, so it never removes
 the runner that the source has registered.
 
 ## Cache management
 
-The Settings page shows the current tool cache and BuildKit cache size (live `podman unshare du`
-inside the module user namespace). The cache limit can be changed under advanced options; when the
-BuildKit cache exceeds it, the container entrypoint prunes it before a new job.
+| Cache | Contents | Shared by slots | Limit |
+| :--- | :--- | :--- | :--- |
+| Tool cache | Node, Python, Go … installed by `setup-*` actions, Android SDK | no | none |
+| Dependency cache | downloads and build caches of package managers, browsers | yes, see below | `dep_cache_max_gb`, default 30 |
+| BuildKit cache | `/home/runner/.buildx-cache` | no | `cache_max_gb`, default 15, per slot |
 
-Purge both cache volumes and dangling container images of this module user:
+The dependency cache is one volume. A tool shares its directory between slots when it can be used by two
+jobs at the same time; the others get a directory per slot:
+
+| Tool | Location in the cache | Set by |
+| :--- | :--- | :--- |
+| npm | `npm` | `npm_config_cache` |
+| pnpm | `pnpm-store` | `store-dir` in the pnpm settings |
+| pip, uv | `pip`, `uv` | `PIP_CACHE_DIR`, `UV_CACHE_DIR` |
+| Go modules and builds | `go/mod`, `go/build` | `GOMODCACHE`, `GOCACHE` |
+| Playwright, Corepack | `ms-playwright`, `corepack` | `PLAYWRIGHT_BROWSERS_PATH`, `COREPACK_HOME` |
+| Puppeteer, Cypress, Composer, NuGet, Bun, Deno | `slot-N/…` | their cache variables |
+| Yarn, Maven, Gradle (`caches`, `wrapper`), Cargo (`registry`, `git`), node-gyp, Electron | `slot-N/…` | symlinks in `$HOME` |
+
+A workflow that sets one of these variables itself wins. Settings and credential files next to the cached
+directories (`~/.npmrc`, `~/.m2/settings.xml`, `~/.gradle/gradle.properties`, `~/.cargo/credentials.toml`)
+stay in the job container and are deleted with it. Turn **Dependency cache** off (`dependency_cache`) to
+give every job empty caches again.
+
+Before a runner starts, the dependency cache is pruned when it is larger than `dep_cache_max_gb`: whole
+tool directories are removed, largest first, until it fits. It is never pruned while a job runs, so with
+several busy slots it can be over the limit for a while. `0` turns pruning off. The BuildKit cache of a
+slot is emptied before a job when it exceeds `cache_max_gb`.
+
+The Settings page shows the size of the three caches. Clear them all and remove dangling container images
+of this module user with the **Clear cache** button or:
 
 ```bash
 api-cli run module/github-runner1/clear-cache --data '{}'
 ```
 
-The same action is available from the **Clear cache** button. Run it while no CI job is active.
-The volumes themselves are preserved; their contents and dangling images are removed. Tagged
-base images and the runner app image stay cached for fast restarts.
+**Clear cache does nothing while a job runs** in any slot: it returns `"job_running": true` and an error
+message. Run it again when the runner is idle. The result reports the `tool`, `dependency` and `build`
+caches separately. Tagged base images and the runner app image stay cached for fast restarts.
 
 ## Security
 
 - **Never attach a self-hosted runner to a public repository.** Workflow code from forks and
   pull requests can execute arbitrary commands. Ephemeral containers limit persistence, not the
   trust you place in the repository's workflows.
+- **The caches are shared by every job of the runner**: all branches and pull requests of the
+  repository, and for an organization runner all repositories that may use it. A job can put a
+  modified package, build result, browser or tool into a cache, and a later job, for example a release
+  build, runs it. Ephemeral containers do not protect against this. Use separate module instances for
+  code that you trust differently, limit the runner group to those repositories, and turn the
+  dependency cache off where this matters more than speed.
 - Prefer a **dedicated worker node** with no other sensitive services.
 - **Podman socket exposure is a trust boundary.** With `expose_podman_socket=true`, a workflow can
   control the module user's rootless Podman daemon. That daemon can bind-mount the module state
@@ -306,7 +458,12 @@ base images and the runner app image stay cached for fast restarts.
   repositories whose workflow changes are reviewed. Keep it disabled for shell-only CI.
 - The runner is unprivileged and rootless. `sudo` gives a job root inside its own container, which is
   an unprivileged subordinate UID on the node. Do not add privileged containers or host mounts to the
-  app image.
+  app image. Extra packages are installed with the same `sudo`, inside the job container only, from
+  the Ubuntu, Docker and GitHub CLI repositories of the image.
+- Slots of an instance run under the same module user. They are separate containers, but share the
+  dependency cache and, when exposed, the Podman socket; on SELinux nodes they also share one SELinux
+  level so that they can read each other's cache files. Run jobs that must not see each other on
+  separate instances.
 - Secrets are stored only in 0600 files, never in Redis or `state/environment`. The UI receives only
   boolean flags. `state/passwords.env` is included in NS8 backups; protect the backup repository.
 - The GitHub JIT token is single-use and short-lived. It exists only in the runner container's
@@ -317,11 +474,11 @@ base images and the runner app image stay cached for fast restarts.
 ## Operations
 
 ```bash
-# service state
-runagent -m github-runner1 systemctl --user status github-runner.service
+# service state of all slots
+runagent -m github-runner1 systemctl --user status 'github-runner*.service'
 
-# logs (JIT registration, container output, errors)
-journalctl --user -u github-runner.service -f
+# logs (JIT registration, container output, errors); slot 2: github-runner@2.service
+runagent -m github-runner1 journalctl --user -u github-runner.service -f
 
 # what the runner is doing, recent jobs and last error
 api-cli run module/github-runner1/get-runner-status --data '{}'
@@ -346,11 +503,15 @@ remove-module --no-preserve github-runner1
   you change the permissions of an App, accept them in its installation page too.
 - **A limit is not applied**: the operating system does not delegate that cgroup controller to module
   users. The runner works without the limit.
+- **The runner does not start after you add extra packages**: the status shows the message of
+  `apt-get`. Use exact Ubuntu 24.04 package names. Installing takes place at every runner start and
+  needs the package repositories; a slow or large installation delays the next job.
 
 ## Development and testing
 
 Python unit tests cover URL/credential validation, secret preservation, PAT/App flows and App
-creation against a mock GitHub API, file permissions, and the supervisor with a scripted Podman:
+creation against a mock GitHub API, file permissions, the supervisor and the cache actions with a
+scripted Podman, and the shell code of the runner container:
 
 ```bash
 python3 -m unittest discover -s tests/unit -v

@@ -1,8 +1,8 @@
 # Architecture
 
 `ns8-github-runner` is an agent-only NS8 module with one workload container per
-instance. There is no Traefik route, no exposed TCP/UDP port, and no
-authorization to call another module's actions.
+job slot (1 to 8 slots per instance). There is no Traefik route, no exposed
+TCP/UDP port, and no authorization to call another module's actions.
 
 ## Components
 
@@ -13,8 +13,8 @@ authorization to call another module's actions.
                            |
   NS8 module user (github-runnerN)
   ├── systemd --user
-  │   ├── github-runner.service
-  │   │   └── run-runner.py   supervisor, one cycle per job:
+  │   ├── github-runner.service (slot 1), github-runner@2..8.service
+  │   │   └── run-runner.py   supervisor of one slot, one cycle per job:
   │   │                       register -> podman run --jitconfig -> clean up
   │   └── podman.socket (optional, exposed only when enabled)
   ├── state/
@@ -26,17 +26,33 @@ authorization to call another module's actions.
   │   ├── jit-status.json      last registration (transient)
   │   └── github-app-setup.json  pending App creation, 0600 (transient)
   └── volumes/
-      ├── runner-cache         tool cache (not backed up)
-      └── runner-buildcache    BuildKit cache (not backed up)
+      ├── runner-cache[-N]     tool cache, one per slot (not backed up)
+      ├── runner-buildcache[-N] BuildKit cache, one per slot (not backed up)
+      └── runner-depcache      dependency caches, all slots (not backed up)
 ```
 
 The module image contains `imageroot/` (actions, host scripts, systemd units,
 hooks) and the compiled Vue UI. Its `org.nethserver.images` label points to
 `github-runner-app`, the workload image, so NS8 pulls both automatically.
 
+## Job slots
+
+`RUNNER_SLOTS` sets how many jobs the instance runs at once. Slot 1 keeps the
+unit `github-runner.service`, the container `github-runner` and the state file
+names it had before there were slots, so an existing instance upgrades without
+migration. Slot `N` above 1 is the template instance `github-runner@N.service`
+with the container `github-runner-N`, state files with the suffix `-N` and the
+volumes `runner-cache-N` and `runner-buildcache-N`. The slot units have no
+dependency on each other: one that fails must not cancel the jobs of the rest.
+`bin/start-runner` enables and restarts the units of the configured slots and
+stops and disables the ones above.
+
+Only slot 1's volumes and `runner-depcache` are declared in
+`org.nethserver.volumes`, so only they can be placed on an additional disk.
+
 ## Supervisor
 
-`github-runner.service` is a `Type=notify` unit whose main process,
+Each slot unit is a `Type=notify` unit whose main process,
 `bin/run-runner.py`, lives across jobs. It replaces a unit that ran one
 container per start, which could not tell a working runner from a broken one:
 `run.sh` exits with code 0 also after a fatal error, so systemd restarted it
@@ -119,8 +135,8 @@ the source instance, which the copy must not remove.
   `ephemeral.env`.
 - `configure-module/20configure`: validates/merges settings, writes secrets,
   environment, and a fresh empty `ephemeral.env`.
-- `bin/start-runner`: enables and restarts the unit of a configured instance,
-  without waiting for it. It is the `80start_services` step of every action
+- `bin/start-runner`: enables and restarts the slot units of a configured
+  instance, without waiting for them. It is the `80start_services` step of every action
   below; a GitHub outage does not roll back the saved configuration.
 - `get-runner-status`: what the UI polls; reads local state only.
 - `check-connection`: verifies credentials, permissions and target on GitHub.
@@ -136,10 +152,48 @@ the source instance, which the copy must not remove.
 
 ## Cache model
 
-- `/home/runner/_work/_tool` -> `runner-cache`.
-- `/home/runner/.buildx-cache` -> `runner-buildcache`.
-- `get-configuration` measures both with `podman unshare du -sm` so files
-  owned by mapped sub-UIDs are counted correctly.
-- `clear-cache` wipes the volumes through `podman unshare` and prunes dangling
-  images of the module user's rootless storage. The module app image and tagged
-  base images are preserved for fast restarts.
+- `/home/runner/_work/_tool` -> `runner-cache[-N]`, one per slot: the
+  `setup-*` actions replace a tool directory without any lock.
+- `/home/runner/.buildx-cache` -> `runner-buildcache[-N]`, one per slot: a
+  local BuildKit cache export is not safe for two writers.
+- `/home/runner/.depcache` -> `runner-depcache`, all slots.
+  `container/caches.sh` points the package managers at it with environment
+  variables, the pnpm settings and symlinks in `$HOME`. A tool shares its
+  directory between slots only when it locks or writes atomically inside that
+  directory; the others get `slot-N/`.
+
+### The cache lock
+
+`runner-depcache/.lock` is a `flock` that works across the containers of the
+slots, because they share the kernel and the file system.
+
+- A running job holds it **shared**: the runner calls
+  `job-started.sh` (`ACTIONS_RUNNER_HOOK_JOB_STARTED`), which leaves a small
+  process with the lock until the job ends.
+- Pruning before a runner starts and the `clear-cache` action need it
+  **exclusive** and never wait for it: with a job running they do nothing. A
+  job that starts while they work waits in the hook.
+
+An idle runner holds no lock, so maintenance is not blocked by the other slots
+waiting for work.
+
+`get-configuration` measures the volumes and `clear-cache` empties them from a
+container of the app image as root of the user namespace, which also removes
+read-only Go modules and files that jobs created with `sudo`. `clear-cache`
+removes the volumes of slots that are no longer configured and prunes dangling
+images of the module user's rootless storage. The module app image and tagged
+base images are preserved for fast restarts.
+
+## Extra packages
+
+`EXTRA_PACKAGES` is validated by the module and again by the entrypoint, which
+installs the packages with `sudo apt-get` before the runner connects. The
+runner user has had passwordless `sudo` in its container all along, as on
+GitHub-hosted runners, so this adds no privilege. A package that cannot be
+installed stops the start, and the status shows the `apt-get` message.
+
+## SELinux
+
+With the Podman socket not exposed, job containers run as `container_engine_t`
+at level `s0`. Containers of different slots share volumes; with the default
+per-container categories, a file that one creates could not be read by another.
