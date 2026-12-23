@@ -5,16 +5,25 @@
 #
 # Entrypoint of the ephemeral GitHub Actions runner container.
 # Validates ENCODED_JIT_CONFIG, prepares the persistent cache directories,
-# prunes the BuildKit cache if over CACHE_MAX_GB, wires docker -> rootless
-# Podman socket when present, and runs ./run.sh --jitconfig until one job
-# finishes. The supervisor (run-runner.py) then starts a new container.
+# prunes the caches that are over their limit, installs the extra packages,
+# wires docker -> rootless Podman socket when present, and runs
+# ./run.sh --jitconfig until one job finishes. The supervisor (run-runner.py)
+# then starts a new container.
 
 set -euo pipefail
+
+# shellcheck source=caches.sh
+source /usr/local/lib/ns8-runner/caches.sh
 
 if [[ -z "${ENCODED_JIT_CONFIG:-}" ]]; then
     echo "ERROR: ENCODED_JIT_CONFIG is missing. The supervisor must register the runner before it starts the container." >&2
     exit 1
 fi
+
+# Keep the single-use JIT config out of the environment of everything below
+# and of the job.
+jit_config="${ENCODED_JIT_CONFIG}"
+unset ENCODED_JIT_CONFIG
 
 if [[ ! -w /home/runner/_work ]]; then
     echo "ERROR: the work directory /home/runner/_work is not writable by $(id -un)." >&2
@@ -24,7 +33,7 @@ fi
 # Persistent cache mounts may be owned by the host module user on first
 # start. With keep-id they are normally writable; fall back to chown if not.
 mkdir -p /home/runner/_work/_tool /home/runner/.buildx-cache 2>/dev/null || true
-for dir in /home/runner/_work/_tool /home/runner/.buildx-cache; do
+for dir in /home/runner/_work/_tool /home/runner/.buildx-cache "${DEPCACHE_DIR}"; do
     if [[ -d "${dir}" && ! -w "${dir}" ]]; then
         chown -R "$(id -u):$(id -g)" "${dir}" 2>/dev/null \
             || sudo /usr/bin/chown -R "$(id -u):$(id -g)" "${dir}" 2>/dev/null \
@@ -32,14 +41,7 @@ for dir in /home/runner/_work/_tool /home/runner/.buildx-cache; do
     fi
 done
 
-# The Android SDK is in the tool cache, which starts empty and can be cleared.
-# Offer sdkmanager at its usual path; it downloads itself when a job needs it.
-ANDROID_TOOLS=/home/runner/_work/_tool/android-sdk/cmdline-tools/latest/bin
-if [[ ! -e "${ANDROID_TOOLS}/sdkmanager" ]]; then
-    mkdir -p "${ANDROID_TOOLS}" \
-        && ln -sf /usr/local/lib/android/bootstrap/sdkmanager "${ANDROID_TOOLS}/sdkmanager" \
-        || echo "WARNING: cannot prepare the Android SDK directory" >&2
-fi
+prepare_android_sdk
 
 # Prune the persistent BuildKit cache before starting a new job when it
 # exceeds CACHE_MAX_GB (0 disables automatic pruning).
@@ -53,6 +55,19 @@ if [[ "${CACHE_MAX_GB}" =~ ^[0-9]+$ ]] && (( CACHE_MAX_GB > 0 )); then
         echo "Pruning BuildKit cache (${CURRENT_KB} KB > ${MAX_CACHE_KB} KB, limit ${CACHE_MAX_GB} GB)..."
         find "${CACHE_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
     fi
+fi
+
+# Caches of the package managers, and the lock that protects them while a job
+# runs. The hook is set even without caches: clear-cache relies on the lock to
+# see that a job is running.
+prune_dependency_cache || echo "WARNING: cannot prune the dependency cache" >&2
+setup_dependency_caches
+depcache_lock_file > /dev/null
+export ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/lib/ns8-runner/job-started.sh
+
+if ! install_extra_packages; then
+    echo "ERROR: cannot install the extra packages: ${EXTRA_PACKAGES}" >&2
+    exit 1
 fi
 
 # When expose_podman_socket is enabled the module mounts its rootless Podman
@@ -71,10 +86,6 @@ if [[ -S "/var/run/docker.sock" ]]; then
 fi
 
 cd /home/runner
-
-# Keep the single-use JIT config out of the environment of the job.
-jit_config="${ENCODED_JIT_CONFIG}"
-unset ENCODED_JIT_CONFIG
 
 # exec, not a background job: bash starts background jobs with SIGINT ignored,
 # and SIGINT is how run.sh stops the runner. It would then sit there until it

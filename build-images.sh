@@ -56,7 +56,7 @@ buildah add "${container}" ui/dist /ui
 buildah config --entrypoint=/ \
     --label="org.nethserver.rootfull=0" \
     --label="org.nethserver.min-core=3.20.1" \
-    --label="org.nethserver.volumes=runner-cache runner-buildcache" \
+    --label="org.nethserver.volumes=runner-cache runner-buildcache runner-depcache" \
     --label="org.nethserver.images=${repobase}/${reponame}-app:${IMAGETAG:-latest}" \
     "${container}"
 

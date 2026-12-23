@@ -337,8 +337,10 @@ def open_session(base):
 # --- JIT runner registration ------------------------------------------------
 
 
-def mint_jit_config(base):
+def mint_jit_config(base, slot=1):
     """Register a single-use runner and write state/ephemeral.env (0600).
+
+    Slots after the first have their own files, see conf.slot_file().
 
     Returns (session, record): the session that owns the registration and a
     record with runner_id and runner_name.
@@ -356,12 +358,13 @@ def mint_jit_config(base):
         raise GitHubError("RUNNER_GROUP_ID must be a positive integer")
 
     module_id = str(env.get("MODULE_ID") or "github-runner")
-    name = "%s-%s" % (
+    name = "%s%s-%s" % (
         conf.runner_name_base(env, module_id, socket.gethostname()),
+        "" if slot == 1 else "-s%d" % slot,
         uuid.uuid4().hex[:8],
     )
     encoded, runner_id = session.register_runner(name, labels, group_id)
-    conf.write_private_envfile(base / "ephemeral.env", {"ENCODED_JIT_CONFIG": encoded})
+    conf.write_private_envfile(conf.slot_file(base, conf.EPHEMERAL_FILE, slot), {"ENCODED_JIT_CONFIG": encoded})
     record = {
         "last_token_at": conf.utc_now(),
         "last_runner_name": name,
@@ -371,7 +374,7 @@ def mint_jit_config(base):
         "scope": session.info["scope"],
         "auth_mode": session.auth_mode,
     }
-    conf.write_private_json(base / "jit-status.json", record)
+    conf.write_private_json(conf.slot_file(base, conf.JIT_STATUS_FILE, slot), record)
     return session, record
 
 

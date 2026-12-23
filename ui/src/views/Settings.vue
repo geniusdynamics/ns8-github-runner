@@ -45,7 +45,7 @@
     <cv-row>
       <cv-column>
         <cv-tile :light="true">
-          <cv-form @submit.prevent="configureModule">
+          <cv-form novalidate @submit.prevent="configureModule">
             <NsTextInput
               :label="$t('settings.github_url')"
               placeholder="https://github.com/owner/repo"
@@ -214,6 +214,19 @@
               ref="runner_name"
             />
 
+            <NsTextInput
+              :label="$t('settings.runner_slots')"
+              type="number"
+              min="1"
+              max="8"
+              placeholder="1"
+              v-model.trim="runner_slots"
+              :helper-text="$t('settings.runner_slots_helper')"
+              :invalid-message="error.runner_slots"
+              :disabled="isFormDisabled"
+              ref="runner_slots"
+            />
+
             <cv-accordion ref="accordion" class="maxwidth mg-bottom-lg">
               <cv-accordion-item :open="advancedOpen">
                 <template slot="title">{{ $t("settings.advanced") }}</template>
@@ -267,6 +280,43 @@
                     ref="cache_max_gb"
                   />
                   <NsToggle
+                    :label="$t('settings.dependency_cache')"
+                    value="dependency_cache"
+                    :form-item="true"
+                    v-model="dependency_cache"
+                    :disabled="isFormDisabled"
+                    ref="dependency_cache"
+                  >
+                    <template slot="text-left">{{
+                      $t("common.disabled")
+                    }}</template>
+                    <template slot="text-right">{{
+                      $t("common.enabled")
+                    }}</template>
+                  </NsToggle>
+                  <p class="toggle-helper bx--form__helper-text">
+                    {{ $t("settings.dependency_cache_helper") }}
+                  </p>
+                  <NsTextInput
+                    :label="$t('settings.dep_cache_max_gb')"
+                    type="number"
+                    placeholder="30"
+                    v-model.trim="dep_cache_max_gb"
+                    :helper-text="$t('settings.dep_cache_max_gb_helper')"
+                    :invalid-message="error.dep_cache_max_gb"
+                    :disabled="isFormDisabled"
+                    ref="dep_cache_max_gb"
+                  />
+                  <NsTextInput
+                    :label="$t('settings.extra_packages')"
+                    placeholder="libpq-dev, ffmpeg"
+                    v-model.trim="extra_packages"
+                    :helper-text="$t('settings.extra_packages_helper')"
+                    :invalid-message="error.extra_packages"
+                    :disabled="isFormDisabled"
+                    ref="extra_packages"
+                  />
+                  <NsToggle
                     :label="$t('settings.expose_podman_socket')"
                     value="expose_podman_socket"
                     :form-item="true"
@@ -275,10 +325,10 @@
                     ref="expose_podman_socket"
                   >
                     <template slot="text-left">{{
-                      $t("settings.disabled")
+                      $t("common.disabled")
                     }}</template>
                     <template slot="text-right">{{
-                      $t("settings.enabled")
+                      $t("common.enabled")
                     }}</template>
                   </NsToggle>
                   <NsInlineNotification
@@ -388,8 +438,23 @@
             <strong>{{ $t("settings.current_cache_usage") }}:</strong>
             {{ formatSize(cache_size_mb) }}
             ({{ $t("settings.tool_cache") }}: {{ formatSize(tool_cache_mb) }},
+            {{ $t("settings.dep_cache") }}: {{ formatSize(dep_cache_mb) }},
             {{ $t("settings.build_cache") }}: {{ formatSize(build_cache_mb) }})
           </p>
+          <NsInlineNotification
+            v-if="clearCacheRefused"
+            kind="warning"
+            :title="$t('settings.cache_not_cleared_title')"
+            :description="$t('settings.cache_not_cleared_description')"
+            :showCloseButton="false"
+          />
+          <NsInlineNotification
+            v-if="error.clearCache && !clearCacheModalVisible"
+            kind="error"
+            :title="$t('action.clear-cache')"
+            :description="error.clearCache"
+            :showCloseButton="false"
+          />
           <NsButton
             kind="danger--tertiary"
             :icon="TrashCan20"
@@ -397,7 +462,7 @@
             :disabled="
               isFormDisabled || loading.clearCache || cache_size_mb === 0
             "
-            @click="clearCacheModalVisible = true"
+            @click="askClearCache"
             >{{ $t("settings.clear_cache") }}</NsButton
           >
         </cv-tile>
@@ -452,6 +517,21 @@ import RunnerStatusTile from "../components/RunnerStatusTile";
 import GithubAppSetup from "../components/GithubAppSetup";
 import { newTokenUrl, parseTarget, runnersUrl } from "../lib/github";
 
+// Exact Debian package names, as the configure-module action accepts them
+const PACKAGE_NAME = /^[a-z0-9][a-z0-9+.-]{0,62}[a-z0-9+]$/;
+const MAX_PACKAGES = 50;
+const MAX_PACKAGES_LENGTH = 2000;
+
+const ADVANCED_FIELDS = [
+  "runner_group_id",
+  "job_cpu_limit",
+  "job_memory_limit",
+  "shm_size_mb",
+  "cache_max_gb",
+  "dep_cache_max_gb",
+  "extra_packages",
+];
+
 export default {
   name: "Settings",
   components: { RunnerStatusTile, GithubAppSetup },
@@ -485,13 +565,18 @@ export default {
       github_app_settings_url: "",
       runner_name: "",
       runner_labels: "self-hosted,linux,x64,ns8",
+      runner_slots: 1,
       runner_group_id: 1,
       expose_podman_socket: false,
       job_memory_limit: "4g",
       job_cpu_limit: "2",
       shm_size_mb: 512,
       cache_max_gb: 15,
+      dependency_cache: true,
+      dep_cache_max_gb: 30,
+      extra_packages: "",
       tool_cache_mb: 0,
+      dep_cache_mb: 0,
       build_cache_mb: 0,
       cache_size_mb: 0,
       configured: false,
@@ -500,6 +585,8 @@ export default {
       advancedOpen: false,
       manualAppOpen: false,
       clearCacheModalVisible: false,
+      // The backend cleared nothing because a job is running
+      clearCacheRefused: false,
       validationErrorDetails: [],
       loading: {
         getConfiguration: false,
@@ -520,11 +607,14 @@ export default {
         github_app_private_key: "",
         runner_name: "",
         runner_labels: "",
+        runner_slots: "",
         runner_group_id: "",
         job_cpu_limit: "",
         job_memory_limit: "",
         shm_size_mb: "",
         cache_max_gb: "",
+        dep_cache_max_gb: "",
+        extra_packages: "",
       },
     };
   },
@@ -630,6 +720,7 @@ export default {
       this.has_private_key = Boolean(cfg.has_private_key);
       this.runner_name = cfg.runner_name || "";
       this.runner_labels = cfg.runner_labels || "self-hosted,linux,x64,ns8";
+      this.runner_slots = cfg.runner_slots || 1;
       this.runner_group_id = cfg.runner_group_id || 1;
       this.expose_podman_socket = Boolean(cfg.expose_podman_socket);
       this.job_memory_limit = cfg.job_memory_limit || "4g";
@@ -638,13 +729,43 @@ export default {
       this.cache_max_gb = Number.isInteger(cfg.cache_max_gb)
         ? cfg.cache_max_gb
         : 15;
+      this.dependency_cache = cfg.dependency_cache !== false;
+      this.dep_cache_max_gb = Number.isInteger(cfg.dep_cache_max_gb)
+        ? cfg.dep_cache_max_gb
+        : 30;
+      this.extra_packages = cfg.extra_packages || "";
       this.tool_cache_mb = cfg.tool_cache_mb || 0;
+      this.dep_cache_mb = cfg.dep_cache_mb || 0;
       this.build_cache_mb = cfg.build_cache_mb || 0;
       this.cache_size_mb = cfg.cache_size_mb || 0;
       this.configured = Boolean(cfg.configured);
       this.github_pat = "";
       this.github_app_private_key = "";
       this.loading.getConfiguration = false;
+    },
+    // An empty field is not valid: Number("") would silently become 0
+    isIntegerInRange(value, min, max) {
+      const number = Number(value);
+      return (
+        String(value).trim() !== "" &&
+        Number.isInteger(number) &&
+        number >= min &&
+        number <= max
+      );
+    },
+    areExtraPackagesValid() {
+      const names = this.extra_packages.split(/[\s,]+/).filter(Boolean);
+      return (
+        this.extra_packages.length <= MAX_PACKAGES_LENGTH &&
+        new Set(names).size <= MAX_PACKAGES &&
+        names.every((name) => PACKAGE_NAME.test(name))
+      );
+    },
+    // Errors inside a closed accordion would not be visible
+    showAdvancedErrors() {
+      if (ADVANCED_FIELDS.some((field) => this.error[field])) {
+        this.$refs.accordion.state = [true];
+      }
     },
     validateConfigureModule() {
       this.clearErrors(this);
@@ -677,16 +798,32 @@ export default {
           this.manualAppOpen = true;
         }
       }
+      if (!this.isIntegerInRange(this.runner_slots, 1, 8)) {
+        this.error.runner_slots = this.$t("settings.invalid_runner_slots");
+        if (ok) this.focusElement("runner_slots");
+        ok = false;
+      }
       const shm = Number(this.shm_size_mb);
       if (!Number.isInteger(shm) || shm < 64 || shm > 16384) {
         this.error.shm_size_mb = this.$t("settings.invalid_shm_size");
         if (ok) this.focusElement("shm_size_mb");
         ok = false;
       }
-      const cache = Number(this.cache_max_gb);
-      if (!Number.isInteger(cache) || cache < 0 || cache > 1000) {
+      if (!this.isIntegerInRange(this.cache_max_gb, 0, 1000)) {
         this.error.cache_max_gb = this.$t("settings.invalid_cache_max_gb");
         if (ok) this.focusElement("cache_max_gb");
+        ok = false;
+      }
+      if (!this.isIntegerInRange(this.dep_cache_max_gb, 0, 1000)) {
+        this.error.dep_cache_max_gb = this.$t(
+          "settings.invalid_dep_cache_max_gb"
+        );
+        if (ok) this.focusElement("dep_cache_max_gb");
+        ok = false;
+      }
+      if (!this.areExtraPackagesValid()) {
+        this.error.extra_packages = this.$t("settings.invalid_extra_packages");
+        if (ok) this.focusElement("extra_packages");
         ok = false;
       }
       const group = Number(this.runner_group_id);
@@ -697,6 +834,7 @@ export default {
         if (ok) this.focusElement("runner_group_id");
         ok = false;
       }
+      this.showAdvancedErrors();
       return ok;
     },
     configureModuleData() {
@@ -709,14 +847,16 @@ export default {
         github_app_private_key: this.github_app_private_key,
         runner_name: this.runner_name.trim(),
         runner_labels: this.runner_labels.trim(),
+        runner_slots: Number(this.runner_slots),
         runner_group_id: Number(this.runner_group_id) || 1,
         expose_podman_socket: this.expose_podman_socket,
         job_memory_limit: this.job_memory_limit.trim(),
         job_cpu_limit: this.job_cpu_limit.trim(),
         shm_size_mb: Number(this.shm_size_mb) || 512,
-        cache_max_gb: Number.isInteger(Number(this.cache_max_gb))
-          ? Number(this.cache_max_gb)
-          : 15,
+        cache_max_gb: Number(this.cache_max_gb),
+        dependency_cache: this.dependency_cache,
+        dep_cache_max_gb: Number(this.dep_cache_max_gb),
+        extra_packages: this.extra_packages.trim(),
       };
     },
     configureModuleValidationFailed(validationErrors) {
@@ -733,11 +873,14 @@ export default {
             "github_app_installation_id",
             "runner_labels",
             "runner_name",
+            "runner_slots",
             "runner_group_id",
             "job_cpu_limit",
             "job_memory_limit",
             "shm_size_mb",
             "cache_max_gb",
+            "dep_cache_max_gb",
+            "extra_packages",
           ];
           if (!focused && focusable.includes(param)) {
             this.focusElement(param);
@@ -747,6 +890,7 @@ export default {
           this.error.configureModule = this.$t("settings." + verr.error);
         }
       }
+      this.showAdvancedErrors();
     },
     async configureModule() {
       if (!this.validateConfigureModule()) {
@@ -838,6 +982,11 @@ export default {
       }
       return `${value} MB`;
     },
+    askClearCache() {
+      this.error.clearCache = "";
+      this.clearCacheRefused = false;
+      this.clearCacheModalVisible = true;
+    },
     async clearCache() {
       this.loading.clearCache = true;
       this.error.clearCache = "";
@@ -858,6 +1007,9 @@ export default {
           extra: {
             title: this.$t("action.clear-cache"),
             description: this.$t("settings.clearing_cache_description"),
+            // The task succeeds also when it refuses to clear the caches:
+            // clearCacheCompleted() shows the real result
+            isNotificationHidden: true,
             eventId,
           },
         })
@@ -878,16 +1030,21 @@ export default {
       this.loading.clearCache = false;
       this.clearCacheModalVisible = false;
       const result = (taskResult && taskResult.output) || {};
-      if (result.errors && result.errors.length) {
-        this.error.clearCache = result.errors.join("\n");
+      if (result.job_running) {
+        this.clearCacheRefused = true;
         return;
       }
-      this.createNotification({
+      // Some caches may be cleared also when there are errors
+      this.getConfiguration();
+      if (result.errors && result.errors.length) {
+        this.error.clearCache = result.errors.join(" ");
+        return;
+      }
+      this.createNotificationForApp({
         title: this.$t("settings.cache_cleared_title"),
         description: this.$t("settings.cache_cleared_description"),
         type: "success",
       });
-      this.getConfiguration();
     },
   },
 };
@@ -914,6 +1071,10 @@ export default {
 }
 .maxwidth {
   max-width: 42rem;
+}
+.toggle-helper {
+  font-size: 0.75rem;
+  margin-bottom: $spacing-06;
 }
 .radio-group-wrapper {
   margin-top: $spacing-05;

@@ -14,6 +14,8 @@ ${INSTALL_TOKEN}    install-token-1
 ${ENCODED_JIT}      TEST-ENCODED-JIT-CONFIG
 ${DEFAULT_LABELS}   self-hosted,linux,x64,ns8
 ${APP_KEY_FILE}     ${CURDIR}/fixtures/test_app_key.pem
+# A release from before job slots, to test the upgrade from it
+${PREVIOUS_IMAGE}   ghcr.io/geniusdynamics/github-runner:1.1.0-testing.1
 ${CALLBACK_URL}     https://node.example.org/cluster-admin/apps/github-runner1/github-app-callback.html
 
 *** Keywords ***
@@ -93,6 +95,19 @@ Runner status is
     Should Be Equal    ${status}[phase]    ${phase}    ${status}
     RETURN    ${status}
 
+Slot has run a job
+    [Arguments]    ${slot}
+    ${status} =    Run action    get-runner-status
+    ${found} =    Evaluate    any(j["slot"] == ${slot} for j in $status["recent_jobs"])
+    Should Be True    ${found}    ${status}
+    RETURN    ${status}
+
+Unit state is
+    [Arguments]    ${verb}    ${unit}    ${expected}
+    # is-active and is-enabled exit with an error for inactive and disabled
+    ${output} =    Execute Command    runagent -m ${module_id} systemctl --user ${verb} ${unit}
+    Should Be Equal    ${output}    ${expected}
+
 Registered runners
     ${output}  ${rc} =    Execute Command    curl -fsS -H 'Authorization: Bearer ${INSTALL_TOKEN}' ${MOCK_URL}/api/v3/orgs/my-org/actions/runners
     ...    return_rc=True
@@ -104,6 +119,12 @@ Runner has completed jobs
     ${status} =    Run action    get-runner-status
     Should Be True    ${status}[jobs_total] >= ${count}    ${status}
     RETURN    ${status}
+
+Unit is active
+    [Arguments]    ${instance}    ${unit}
+    ${output}  ${rc} =    Execute Command    runagent -m ${instance} systemctl --user is-active ${unit}
+    ...    return_rc=True
+    Should Be Equal    ${output}    active    ${unit}
 
 *** Test Cases ***
 Check if github-runner is installed correctly and starts unconfigured
@@ -123,6 +144,11 @@ Check if github-runner is installed correctly and starts unconfigured
     Should Be Equal    ${config}[job_cpu_limit]    2
     Should Be Equal As Integers    ${config}[shm_size_mb]    512
     Should Be Equal As Integers    ${config}[cache_max_gb]    15
+    Should Be Equal As Integers    ${config}[runner_slots]    1
+    Should Be True    ${config}[dependency_cache]
+    Should Be Equal As Integers    ${config}[dep_cache_max_gb]    30
+    Should Be Equal    ${config}[extra_packages]    ${EMPTY}
+    Should Be Equal As Integers    ${config}[dep_cache_mb]    0
     Should Not Be True    ${config}[expose_podman_socket]
     Should Not Be True    ${config}[service_active]
     Should Be Equal As Integers    ${config}[cache_size_mb]    0
@@ -174,6 +200,17 @@ Check configuration validation
     ${bad_memory} =    Evaluate    shlex.quote(json.dumps({"github_url": "https://github.com/owner/repo", "auth_mode": "pat", "github_pat": "x", "job_memory_limit": "0"}))    modules=json,shlex
     ${output} =    Action fails    configure-module    ${bad_memory}
     Should Contain    ${output}    invalid_memory_limit
+
+    FOR    ${name}    IN    foo;id    -o    sudo-    a/b    pkg=1.0    x:arm64
+        ${bad_package} =    Evaluate    shlex.quote(json.dumps({"github_url": "https://github.com/owner/repo", "auth_mode": "pat", "github_pat": "x", "extra_packages": $name}))    modules=json,shlex
+        ${output} =    Action fails    configure-module    ${bad_package}
+        Should Contain    ${output}    invalid_extra_packages
+    END
+
+    # Out of the range of the input schema
+    ${bad_slots} =    Evaluate    shlex.quote(json.dumps({"github_url": "https://github.com/owner/repo", "auth_mode": "pat", "github_pat": "x", "runner_slots": 9}))    modules=json,shlex
+    ${output} =    Action fails    configure-module    ${bad_slots}
+    Should Contain    ${output}    runner_slots
 
 Check PAT configuration, secret isolation and error reporting
     ${payload} =    Evaluate    shlex.quote(json.dumps({"github_url": "${MOCK_URL}/owner/repo", "auth_mode": "pat", "github_pat": "bad-pat", "runner_labels": "self-hosted,linux,x64,ns8", "expose_podman_socket": False, "job_cpu_limit": "2", "job_memory_limit": "4g", "shm_size_mb": 512, "cache_max_gb": 15}))    modules=json,shlex
@@ -304,6 +341,10 @@ Check cache usage and clear-cache action
     Should Contain    ${result}[cleared_volumes]    runner-buildcache
     Should Be True    ${result}[pruned_images]
     Should Be Empty    ${result}[errors]
+    Should Not Be True    ${result}[job_running]
+    Should Be Equal    ${result}[caches][tool]    cleared
+    Should Be Equal    ${result}[caches][build]    cleared
+    Should Be True    $result["caches"]["dependency"] in ("cleared", "empty")
 
     ${config} =    Get config
     Should Be True    ${config}[cache_size_mb] < ${before_cache}
@@ -340,6 +381,64 @@ Check reading the status does not disturb a running job
     Get config
     ${output}  ${rc} =    Module state    podman exec github-runner touch /home/runner/_work/_tool/still-writable
     Should Be Equal As Integers    ${rc}  0    ${output}
+
+Check the cache is not cleared while a job runs
+    Wait Until Keyword Succeeds    60x    1s    Runner status is    busy
+    ${result} =    Run action    clear-cache
+    Should Be True    ${result}[job_running]    ${result}
+    Should Be Empty    ${result}[cleared_volumes]
+    Should Not Be True    ${result}[pruned_images]
+    Should Be Equal    ${result}[caches][tool]    skipped
+    Should Not Be Empty    ${result}[errors]
+    ${output}  ${rc} =    Module state    sh -c 'm="$(podman volume inspect -f "{{.Mountpoint}}" runner-cache)"; echo "$m"; ls -ld "$m" "$m"/* 2>&1'
+    Log    Volume seen from the node: ${output}
+    # Look from a container, as the jobs do
+    ${output}  ${rc} =    Module state    podman run --rm --userns=keep-id:uid=1000,gid=1000 --user=1000 --volume=runner-cache:/data:z --entrypoint /bin/sh ${runner_image} -c 'ls -la /data; test -e /data/still-writable'
+    Should Be Equal As Integers    ${rc}  0    The cache of a running job was cleared: ${output}
+
+Check two slots run jobs at the same time
+    # The other settings and the saved PAT are kept
+    Configure    '{"github_url":"${MOCK_URL}/owner/repo","auth_mode":"pat","runner_slots":2}'
+    ${config} =    Get config
+    Should Be Equal As Integers    ${config}[runner_slots]    2
+    Should Be True    ${config}[has_pat]
+    Should Be Equal    ${config}[runner_labels]    ${DEFAULT_LABELS}
+    Unit state is    is-enabled    github-runner.service    enabled
+    Unit state is    is-enabled    github-runner@2.service    enabled
+    Unit state is    is-enabled    github-runner@3.service    disabled
+    # The first job of the new slot builds images in its own empty tool cache
+    ${status} =    Wait Until Keyword Succeeds    150x    2s    Slot has run a job    2
+    Should Be Equal As Integers    ${status}[runner_slots]    2
+    Length Should Be    ${status}[slots]    2
+    Should Be Equal As Integers    ${status}[slots][1][slot]    2
+    Should Be True    ${status}[slots][0][service_active]
+    Should Be True    ${status}[slots][1][service_active]
+    Should Contain    ${status}[slots][1][runner_name]    -s2-
+    ${mode}  ${rc} =    Module state    stat -c %a ephemeral-2.env
+    Should Be Equal    ${mode}    600
+    ${rc} =    Execute Command    runagent -m ${module_id} sh -c 'podman volume exists runner-cache-2 && podman volume exists runner-buildcache-2 && podman volume exists runner-depcache'
+    ...    return_rc=True  return_stdout=False
+    Should Be Equal As Integers    ${rc}  0
+    ${output}  ${rc} =    Module state    sh -c 'grep -v "^#" "$AGENT_INSTALL_DIR/etc/state-include.conf"'
+    Should Be Equal    ${output}    state/passwords.env
+
+Check a removed slot stops and its cache can be cleared
+    Configure    '{"github_url":"${MOCK_URL}/owner/repo","auth_mode":"pat","runner_slots":1}'
+    Unit state is    is-enabled    github-runner@2.service    disabled
+    Wait Until Keyword Succeeds    100x    1s    Unit state is    is-active    github-runner@2.service    inactive
+    ${status} =    Run action    get-runner-status
+    Length Should Be    ${status}[slots]    1
+    ${output}  ${rc} =    Stop runner service
+    Should Be Equal As Integers    ${rc}  0    ${output}
+    ${result} =    Run action    clear-cache
+    Should Be Empty    ${result}[errors]
+    Should Not Be True    ${result}[job_running]
+    Should Contain    ${result}[cleared_volumes]    runner-cache-2
+    Should Contain    ${result}[cleared_volumes]    runner-depcache
+    Should Be Equal    ${result}[caches]    ${{ {"tool": "cleared", "dependency": "cleared", "build": "cleared"} }}
+    ${rc} =    Execute Command    runagent -m ${module_id} podman volume exists runner-cache-2
+    ...    return_rc=True  return_stdout=False
+    Should Be Equal As Integers    ${rc}  1    The volume of the removed slot is still there
 
 Check a runner that cannot start is reported
     Execute Command    runagent -m ${module_id} python3 -c 'import agent; agent.set_env("GITHUB_RUNNER_APP_IMAGE", "localhost/missing:ci")'
@@ -419,6 +518,51 @@ Check clone and restore hooks recreate 0600 ephemeral.env
     Should Be Equal As Integers    ${rc}  0
     ${mode}  ${rc} =    Module state    stat -c %a ephemeral.env
     Should Be Equal    ${mode}    600
+
+Check an instance of the previous release upgrades without new settings
+    ${output}  ${rc} =    Execute Command    add-module ${PREVIOUS_IMAGE} 1
+    ...    return_rc=True
+    Should Be Equal As Integers    ${rc}  0    ${output}
+    ${data} =    Evaluate    ${output}
+    ${old} =    Set Variable    ${data}[module_id]
+    ${payload} =    Evaluate    shlex.quote(json.dumps({"github_url": "${MOCK_URL}/owner/repo", "auth_mode": "pat", "github_pat": "good-pat", "runner_labels": "self-hosted,linux,upgrade", "cache_max_gb": 7}))    modules=json,shlex
+    ${output}  ${rc} =    Execute Command    api-cli run module/${old}/configure-module --data ${payload}
+    ...    return_rc=True
+    Should Be Equal As Integers    ${rc}  0    ${output}
+
+    ${update} =    Evaluate    shlex.quote(json.dumps({"module_url": "${IMAGE_URL}", "instances": ["${old}"], "force": True}))    modules=json,shlex
+    ${output}  ${rc} =    Execute Command    api-cli run update-module --data ${update}
+    ...    return_rc=True
+    Should Be Equal As Integers    ${rc}  0    ${output}
+
+    ${output}  ${rc} =    Execute Command    api-cli run module/${old}/get-configuration --data '{}'
+    ...    return_rc=True
+    Should Be Equal As Integers    ${rc}  0    ${output}
+    ${config} =    Evaluate    json.loads($output)    modules=json
+    Should Be Equal    ${config}[github_url]    ${MOCK_URL}/owner/repo
+    Should Be Equal    ${config}[runner_labels]    self-hosted,linux,upgrade
+    Should Be True    ${config}[has_pat]
+    Should Be Equal As Integers    ${config}[cache_max_gb]    7
+    Should Be Equal As Integers    ${config}[runner_slots]    1
+    Should Be True    ${config}[dependency_cache]
+    Should Be Equal As Integers    ${config}[dep_cache_max_gb]    30
+    Should Be Equal    ${config}[extra_packages]    ${EMPTY}
+    Should Be True    ${config}[service_active]
+    ${image}  ${rc} =    Execute Command    runagent -m ${old} printenv GITHUB_RUNNER_APP_IMAGE
+    ...    return_rc=True
+    Should Be Equal    ${image}    ${runner_image}
+    ${output}  ${rc} =    Execute Command    runagent -m ${old} systemctl --user is-enabled github-runner.service
+    ...    return_rc=True
+    Should Be Equal    ${output}    enabled
+
+    # The upgraded instance takes more slots like a new one
+    ${output}  ${rc} =    Execute Command    api-cli run module/${old}/configure-module --data '{"github_url":"${MOCK_URL}/owner/repo","auth_mode":"pat","runner_slots":2}'
+    ...    return_rc=True
+    Should Be Equal As Integers    ${rc}  0    ${output}
+    Wait Until Keyword Succeeds    30x    1s    Unit is active    ${old}    github-runner@2.service
+    ${rc} =    Execute Command    remove-module --no-preserve ${old}
+    ...    return_rc=True  return_stdout=False
+    Should Be Equal As Integers    ${rc}  0
 
 Check if github-runner is removed correctly
     ${rc} =    Execute Command    remove-module --no-preserve ${module_id}

@@ -33,6 +33,38 @@ DEFAULT_JOB_MEMORY_LIMIT = "4g"
 DEFAULT_JOB_CPU_LIMIT = "2"
 DEFAULT_SHM_SIZE_MB = 512
 DEFAULT_CACHE_MAX_GB = 15
+DEFAULT_DEP_CACHE_MAX_GB = 30
+
+# One slot runs one job at a time. Slot 1 keeps the names that the unit, the
+# container, the volumes and the state files had before there were slots.
+MAX_SLOTS = 8
+MAX_EXTRA_PACKAGES = 50
+# Per slot; the dependency cache is shared by all slots
+TOOL_VOLUME = "runner-cache"
+BUILD_VOLUME = "runner-buildcache"
+DEP_VOLUME = "runner-depcache"
+
+# Directories under $HOME that package managers use by default and that are
+# bind-mounted from the directory of one slot in the dependency cache volume:
+# (name in the slot directory, path in $HOME). They stay real directories, so
+# tar-based actions such as actions/cache save and restore their contents, and
+# a restore cannot replace them with a link to another slot or runner.
+# Tools with a concurrency-safe shared directory use environment variables
+# instead (container/caches.sh).
+DEPCACHE_BINDS = [
+    ("npm", ".npm"),
+    ("maven-repository", ".m2/repository"),
+    ("maven-wrapper", ".m2/wrapper"),
+    ("gradle-caches", ".gradle/caches"),
+    ("gradle-wrapper", ".gradle/wrapper"),
+    ("cargo-registry", ".cargo/registry"),
+    ("cargo-git", ".cargo/git"),
+    ("yarn", ".cache/yarn"),
+    ("yarn-berry", ".yarn/berry"),
+    ("node-gyp", ".cache/node-gyp"),
+    ("electron", ".cache/electron"),
+    ("electron-builder", ".cache/electron-builder"),
+]
 
 ENV_KEYS = [
     "GITHUB_URL",
@@ -45,6 +77,10 @@ ENV_KEYS = [
     "JOB_CPU_LIMIT",
     "SHM_SIZE_MB",
     "CACHE_MAX_GB",
+    "RUNNER_SLOTS",
+    "DEPENDENCY_CACHE",
+    "DEP_CACHE_MAX_GB",
+    "EXTRA_PACKAGES",
     "GITHUB_APP_ID",
     "GITHUB_APP_INSTALLATION_ID",
     "GITHUB_APP_SLUG",
@@ -55,13 +91,16 @@ ENV_KEYS = [
 # Links of the App created from the UI. They describe one App ID only.
 APP_LINK_KEYS = ("GITHUB_APP_SLUG", "GITHUB_APP_INSTALL_URL", "GITHUB_APP_SETTINGS_URL")
 
+EPHEMERAL_FILE = "ephemeral.env"
+LAST_ERROR_FILE = "last-error"
+JIT_STATUS_FILE = "jit-status.json"
 RUNNER_STATUS_FILE = "runner-status.json"
 APP_SETUP_FILE = "github-app-setup.json"
 
-# Cleared at every settings save
+# Cleared at every settings save, for all slots
 TRANSIENT_STATE_FILES = [
-    "last-error",
-    "jit-status.json",
+    LAST_ERROR_FILE,
+    JIT_STATUS_FILE,
 ]
 # Also cleared in a new copy of the instance: the copy must neither show the
 # jobs of its source nor remove the runner its source has registered.
@@ -74,6 +113,8 @@ LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 _SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _MEMORY_RE = re.compile(r"^[1-9][0-9]*[bkmgtBKMGT]?$")
 _CPU_RE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
+# Exact Debian names: apt reads a trailing "-" as "remove this package"
+_PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9+.-]{0,62}[a-z0-9+]")
 _PEM_RE = re.compile(
     r"-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----\r?\n"
     r".+"
@@ -86,6 +127,35 @@ def state_dir(base=None):
     if base is not None:
         return Path(base)
     return Path(os.environ.get("AGENT_STATE_DIR") or os.getcwd())
+
+
+def _slot_name(name, slot):
+    """Insert the slot number before the extension; slot 1 has none."""
+    if slot == 1:
+        return name
+    stem, ext = os.path.splitext(name)
+    return "%s-%d%s" % (stem, slot, ext)
+
+
+def slot_file(base, name, slot=1):
+    """Path of a state file of one slot."""
+    return state_dir(base) / _slot_name(name, slot)
+
+
+def slot_volume(name, slot=1):
+    return _slot_name(name, slot)
+
+
+def container_name(slot=1):
+    return _slot_name("github-runner", slot)
+
+
+def unit_name(slot=1):
+    return "github-runner.service" if slot == 1 else "github-runner@%d.service" % slot
+
+
+def all_slots():
+    return range(1, MAX_SLOTS + 1)
 
 
 def read_envfile(path):
@@ -176,11 +246,9 @@ def load_secrets(base=None):
     return read_envfile(state_dir(base) / "passwords.env")
 
 
-def ensure_ephemeral(base=None, truncate=True):
+def ensure_ephemeral(base=None, truncate=True, slot=1):
     """Ensure state/ephemeral.env exists with mode 0600 before Podman runs."""
-    base = state_dir(base)
-    base.mkdir(parents=True, exist_ok=True)
-    ensure_private_file(base / "ephemeral.env", truncate=truncate)
+    ensure_private_file(slot_file(base, EPHEMERAL_FILE, slot), truncate=truncate)
 
 
 def clear_transient(base=None, new_identity=False):
@@ -188,8 +256,10 @@ def clear_transient(base=None, new_identity=False):
     names = list(TRANSIENT_STATE_FILES)
     if new_identity:
         names += IDENTITY_STATE_FILES
-    for name in names:
-        p = base / name
+    paths = [slot_file(base, name, slot) for name in names for slot in all_slots()]
+    # Slot 1 keeps an empty file instead, see prepare_state()
+    paths += [slot_file(base, EPHEMERAL_FILE, slot) for slot in all_slots() if slot > 1]
+    for p in paths:
         if p.exists():
             try:
                 p.unlink()
@@ -202,7 +272,7 @@ def prepare_state(base=None, truncate_ephemeral=True, new_identity=False):
 
     ephemeral.env is written by the supervisor before each container start.
     Creating it empty with mode 0600 here discards the previous single-use JIT
-    configuration, if any.
+    configuration, if any. The files of the other slots are removed.
     """
     base = state_dir(base)
     base.mkdir(parents=True, exist_ok=True)
@@ -362,6 +432,20 @@ def validate_runner_name(raw):
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
         return None, "invalid_runner_name"
     return text, None
+
+
+def normalize_packages(raw):
+    """Return a clean list of Debian package names."""
+    packages = []
+    for name in re.split(r"[,\s]+", str(raw or "")):
+        if not name or name in packages:
+            continue
+        if not _PACKAGE_RE.fullmatch(name):
+            raise ValueError("invalid_extra_packages")
+        packages.append(name)
+    if len(packages) > MAX_EXTRA_PACKAGES:
+        raise ValueError("invalid_extra_packages")
+    return packages
 
 
 def runner_name_base(env, module_id, hostname):
@@ -588,6 +672,39 @@ def build_config(request, current_env, current_secrets):
         add_error("cache_max_gb", str(raw_cache or "")[:16], "invalid_cache_max_gb")
         cache_max_gb = DEFAULT_CACHE_MAX_GB
 
+    def pick_int(req_key, env_key, default, minimum, maximum):
+        if req_key in request:
+            raw = request.get(req_key)
+        else:
+            raw = current_env.get(env_key) or default
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = minimum - 1
+        if value < minimum or value > maximum:
+            add_error(req_key, str(raw or "")[:16], "invalid_" + req_key)
+            value = default
+        return value
+
+    runner_slots = pick_int("runner_slots", "RUNNER_SLOTS", 1, 1, MAX_SLOTS)
+    dep_cache_max_gb = pick_int(
+        "dep_cache_max_gb", "DEP_CACHE_MAX_GB", DEFAULT_DEP_CACHE_MAX_GB, 0, 1000
+    )
+    if "dependency_cache" in request:
+        dependency_cache = parse_bool(request.get("dependency_cache"), True)
+    else:
+        dependency_cache = parse_bool(current_env.get("DEPENDENCY_CACHE"), True)
+
+    if "extra_packages" in request:
+        raw_packages = request.get("extra_packages")
+    else:
+        raw_packages = current_env.get("EXTRA_PACKAGES", "")
+    try:
+        packages = normalize_packages(raw_packages)
+    except ValueError:
+        packages = []
+        add_error("extra_packages", str(raw_packages or "")[:100], "invalid_extra_packages")
+
     def pick_text(req_key, env_key):
         value = request.get(req_key) if req_key in request else current_env.get(env_key, "")
         return str(value or "").strip()[:20]
@@ -606,6 +723,10 @@ def build_config(request, current_env, current_secrets):
         "JOB_CPU_LIMIT": cpu_limit,
         "SHM_SIZE_MB": str(shm_mb),
         "CACHE_MAX_GB": str(cache_max_gb),
+        "RUNNER_SLOTS": str(runner_slots),
+        "DEPENDENCY_CACHE": "true" if dependency_cache else "false",
+        "DEP_CACHE_MAX_GB": str(dep_cache_max_gb),
+        "EXTRA_PACKAGES": ",".join(packages),
         "GITHUB_APP_ID": app_id_env,
         "GITHUB_APP_INSTALLATION_ID": inst_env,
     }
@@ -640,6 +761,10 @@ def display_settings(env):
     auth_mode = str(env.get("AUTH_MODE") or "pat").strip().lower()
     if auth_mode not in ("pat", "app"):
         auth_mode = "pat"
+    try:
+        packages = normalize_packages(env.get("EXTRA_PACKAGES"))
+    except ValueError:
+        packages = []
     return {
         "github_url": info["url"] if info else raw_url,
         "scope": info["scope"] if info else "",
@@ -657,14 +782,121 @@ def display_settings(env):
         "job_cpu_limit": str(env.get("JOB_CPU_LIMIT") if env.get("JOB_CPU_LIMIT") is not None else DEFAULT_JOB_CPU_LIMIT),
         "shm_size_mb": as_int("SHM_SIZE_MB", DEFAULT_SHM_SIZE_MB, 64, 16384),
         "cache_max_gb": as_int("CACHE_MAX_GB", DEFAULT_CACHE_MAX_GB, 0, 1000),
+        "runner_slots": as_int("RUNNER_SLOTS", 1, 1, MAX_SLOTS),
+        "dependency_cache": parse_bool(env.get("DEPENDENCY_CACHE"), True),
+        "dep_cache_max_gb": as_int("DEP_CACHE_MAX_GB", DEFAULT_DEP_CACHE_MAX_GB, 0, 1000),
+        "extra_packages": ",".join(packages),
     }
 
 
-def service_state():
-    """Return the systemd state of the runner unit."""
+def depcache_mountpoint(podman_cmd="podman"):
+    """Return the host mount point of runner-depcache, creating the volume."""
+    def podman(*args):
+        return subprocess.run(
+            [podman_cmd] + list(args),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
+        )
+
+    try:
+        proc = podman("volume", "inspect", "--format", "{{.Mountpoint}}", DEP_VOLUME)
+        if proc.returncode != 0:
+            podman("volume", "create", DEP_VOLUME)
+            proc = podman("volume", "inspect", "--format", "{{.Mountpoint}}", DEP_VOLUME)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("Cannot prepare the %s volume: %s" % (DEP_VOLUME, exc))
+    path = proc.stdout.strip()
+    if proc.returncode != 0 or not path:
+        raise RuntimeError(
+            "Cannot inspect the %s volume: %s" % (DEP_VOLUME, (proc.stderr or "").strip()[:200])
+        )
+    return path
+
+
+def prepare_depcache_binds(mountpoint, slot=1):
+    """Create the directories that are bind-mounted into the container of a slot."""
+    slot_dir = os.path.join(mountpoint, "slot-%d" % slot)
+    for source, _target in DEPCACHE_BINDS:
+        os.makedirs(os.path.join(slot_dir, source), exist_ok=True)
+    return slot_dir
+
+
+def cache_volumes():
+    """Return {name: mountpoint} of the existing cache volumes of all slots.
+
+    Volumes of slots that have been removed are included.
+    """
+    proc = subprocess.run(
+        ["podman", "volume", "ls", "--format", "{{.Name}} {{.Mountpoint}}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    found = dict(line.split(None, 1) for line in proc.stdout.splitlines() if " " in line)
+    names = [slot_volume(v, slot) for v in (TOOL_VOLUME, BUILD_VOLUME) for slot in all_slots()]
+    return {name: found[name] for name in names + [DEP_VOLUME] if name in found}
+
+
+def cache_container_args(image, volumes, name=None):
+    """Return a podman command with the cache volumes in /data and a shell.
+
+    Root in the user namespace can read and remove what jobs leave behind:
+    files created with sudo and the read-only modules of Go. A named
+    container can be removed when its client times out; it keeps running
+    otherwise.
+    """
+    args = [
+        "podman", "run", "--rm", "--network=none",
+        "--userns=keep-id:uid=1000,gid=1000",
+        "--user=0",
+        # The runner must be able to read the lock file if it is created here
+        "--security-opt=label=level:s0",
+        "--entrypoint=/bin/sh",
+    ]
+    if name:
+        args.insert(2, "--name=%s" % name)
+    # Shared label: a private one (:Z) would lock a running job out
+    args += ["--volume=%s:/data/%s:z" % (vol, vol) for vol in volumes]
+    return args + [image, "-c"]
+
+
+def run_cache_container(command, name, timeout):
+    """Run a named cache container; kill it if the client times out.
+
+    subprocess.run kills only the podman client on timeout, not the container.
+    Returns (exit code, stdout, error text); the exit code is None on timeout.
+    """
     try:
         proc = subprocess.run(
-            ["systemctl", "--user", "is-active", "github-runner.service"],
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        try:
+            subprocess.run(
+                [command[0], "rm", "-f", name],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return None, "", "no answer in %d seconds" % timeout
+    except OSError as exc:
+        return 127, "", str(exc)
+    return proc.returncode, proc.stdout, (proc.stderr or "").strip()[-300:]
+
+
+def cache_kind(volume):
+    """Return tool, build or dependency for a name of cache_volumes()."""
+    if volume == DEP_VOLUME:
+        return "dependency"
+    return "build" if volume.startswith(BUILD_VOLUME) else "tool"
+
+
+def service_state(slot=1):
+    """Return the systemd state of the unit of one slot."""
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "is-active", unit_name(slot)],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=5,
@@ -674,11 +906,11 @@ def service_state():
         return "unknown"
 
 
-def runner_status(base):
-    """Combine the unit state with the last report of the supervisor."""
+def runner_status(base, slot=1):
+    """Combine the unit state of a slot with the last report of its supervisor."""
     base = state_dir(base)
-    data = read_json(base / RUNNER_STATUS_FILE)
-    state = service_state()
+    data = read_json(slot_file(base, RUNNER_STATUS_FILE, slot))
+    state = service_state(slot)
     active = state in ("active", "reloading")
     configured = is_configured(load_environment(base), load_secrets(base))
     if not configured:
@@ -690,7 +922,9 @@ def runner_status(base):
         phase = str(data.get("phase") or "starting")
     live = active and configured
     try:
-        last_error = (base / "last-error").read_text(encoding="utf-8", errors="replace")
+        last_error = slot_file(base, LAST_ERROR_FILE, slot).read_text(
+            encoding="utf-8", errors="replace"
+        )
     except OSError:
         last_error = ""
     return {
@@ -712,3 +946,45 @@ def runner_status(base):
         "jobs_failed": int(data.get("jobs_failed") or 0),
         "warnings": data.get("warnings") or [],
     }
+
+
+# The phase of the instance is the first of these that a slot has
+_PHASE_ORDER = (
+    "busy", "idle", "reconnecting", "updating", "connecting", "starting",
+    "waiting_app", "error", "stopped", "not_configured",
+)
+_SLOT_FIELDS = (
+    "phase", "service_active", "service_state", "since", "message", "last_error",
+    "next_retry_at", "runner_name", "github_status", "job", "warnings",
+)
+
+
+def instance_status(base):
+    """Status of the whole instance, with one entry per slot in slots."""
+    count = display_settings(load_environment(base))["runner_slots"]
+    slots = [dict(runner_status(base, n), slot=n) for n in range(1, count + 1)]
+
+    # The other fields come from the slot that gives the phase
+    result = dict(min(slots, key=lambda s: _PHASE_ORDER.index(s["phase"])))
+    del result["slot"]
+    active = [s["service_state"] for s in slots if s["service_active"]]
+    if active:
+        result.update(service_active=True, service_state=active[0])
+    # A problem must show up also when another slot works
+    problems = sorted(slots, key=lambda s: s["phase"] != "error")
+    for key in ("message", "last_error", "next_retry_at"):
+        result[key] = next((s[key] for s in problems if s[key]), "")
+    result["runner_version"] = result["runner_version"] or next(
+        (s["runner_version"] for s in slots if s["runner_version"]), ""
+    )
+    jobs = [dict(job, slot=s["slot"]) for s in slots for job in s["recent_jobs"]]
+    jobs.sort(key=lambda job: str(job.get("finished_at") or ""), reverse=True)
+    result.update(
+        recent_jobs=jobs[:10],
+        jobs_total=sum(s["jobs_total"] for s in slots),
+        jobs_failed=sum(s["jobs_failed"] for s in slots),
+        warnings=list(dict.fromkeys(w for s in slots for w in s["warnings"])),
+        runner_slots=count,
+        slots=[{key: s[key] for key in ("slot",) + _SLOT_FIELDS} for s in slots],
+    )
+    return result

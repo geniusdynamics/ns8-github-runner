@@ -1,0 +1,38 @@
+#
+# Copyright (C) 2026 Genius Dynamics
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Ephemeral, rootless GitHub Actions runner: job slot %i (2 to 8). Slot 1 is
+# github-runner.service. Keep the two units the same; the slots do not depend
+# on each other, so that one that fails does not cancel the jobs of the rest.
+#
+# run-runner.py stays up as the main process and runs one container per job,
+# each with a new single-use registration. It pauses after a failure by itself,
+# so this unit restarts only when the supervisor dies. The state of the runner
+# is in state/runner-status-%i.json and in the status text of this unit.
+#
+
+[Unit]
+Description=Ephemeral rootless GitHub Actions runner, slot %i
+Wants=network-online.target podman.socket
+After=network-online.target podman.socket
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+EnvironmentFile=-%S/state/environment
+WorkingDirectory=%S/state
+ExecStart=/usr/bin/python3 %S/bin/run-runner.py %t %S/state %i
+ExecStopPost=/usr/bin/podman rm -f -v --ignore github-runner-%i
+Restart=always
+RestartSec=5
+WatchdogSec=300
+# SIGTERM goes to the supervisor only: it stops the container, lets the runner
+# cancel its job and removes the registration from GitHub.
+KillMode=mixed
+TimeoutStopSec=100
+SyslogIdentifier=%N
+
+[Install]
+WantedBy=default.target

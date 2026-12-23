@@ -21,7 +21,9 @@
         "recent_jobs",
         "jobs_total",
         "jobs_failed",
-        "warnings"
+        "warnings",
+        "runner_slots",
+        "slots"
     ],
     "properties": {
         "phase": {
@@ -118,6 +120,9 @@
                     },
                     "result": {
                         "type": "string"
+                    },
+                    "slot": {
+                        "type": "integer"
                     }
                 }
             }
@@ -132,6 +137,109 @@
             "type": "array",
             "items": {
                 "type": "string"
+            }
+        },
+        "runner_slots": {
+            "type": "integer"
+        },
+        "slots": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": [
+                    "slot",
+                    "phase",
+                    "service_active",
+                    "service_state",
+                    "since",
+                    "message",
+                    "last_error",
+                    "next_retry_at",
+                    "runner_name",
+                    "github_status",
+                    "job",
+                    "warnings"
+                ],
+                "properties": {
+                    "slot": {
+                        "type": "integer"
+                    },
+                    "phase": {
+                        "type": "string",
+                        "enum": [
+                            "not_configured",
+                            "starting",
+                            "connecting",
+                            "waiting_app",
+                            "idle",
+                            "busy",
+                            "updating",
+                            "reconnecting",
+                            "error",
+                            "stopped"
+                        ]
+                    },
+                    "service_active": {
+                        "type": "boolean"
+                    },
+                    "service_state": {
+                        "type": "string"
+                    },
+                    "since": {
+                        "type": "string"
+                    },
+                    "message": {
+                        "type": "string"
+                    },
+                    "last_error": {
+                        "type": "string"
+                    },
+                    "next_retry_at": {
+                        "type": "string"
+                    },
+                    "runner_name": {
+                        "type": "string"
+                    },
+                    "github_status": {
+                        "type": "string",
+                        "enum": [
+                            "online",
+                            "offline",
+                            "missing",
+                            "unknown"
+                        ]
+                    },
+                    "job": {
+                        "anyOf": [
+                            {
+                                "type": "null"
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "name": {
+                                        "type": "string"
+                                    },
+                                    "started_at": {
+                                        "type": "string"
+                                    },
+                                    "finished_at": {
+                                        "type": "string"
+                                    },
+                                    "result": {
+                                        "type": "string"
+                                    }
+                                }
+                            }
+                        ]
+                    },
+                    "warnings": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    }
+                }
             }
         }
     }

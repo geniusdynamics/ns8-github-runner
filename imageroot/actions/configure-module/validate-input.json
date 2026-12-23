@@ -29,7 +29,11 @@
             "job_memory_limit": "8g",
             "job_cpu_limit": "4",
             "shm_size_mb": 1024,
-            "cache_max_gb": 25
+            "cache_max_gb": 25,
+            "runner_slots": 2,
+            "dependency_cache": true,
+            "dep_cache_max_gb": 50,
+            "extra_packages": "ffmpeg,imagemagick"
         }
     ],
     "type": "object",
@@ -118,7 +122,31 @@
             "minimum": 0,
             "maximum": 1000,
             "default": 15,
-            "description": "Maximum BuildKit cache size in GiB pruned before each job (0 disables pruning)"
+            "description": "Maximum BuildKit cache size in GiB per slot, pruned before each job (0 disables pruning)"
+        },
+        "runner_slots": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8,
+            "default": 1,
+            "description": "Jobs that run at the same time. Each slot has its own CPU and memory limit."
+        },
+        "dependency_cache": {
+            "type": "boolean",
+            "default": true,
+            "description": "Keep the downloads of package managers between jobs, shared by all jobs of this instance"
+        },
+        "dep_cache_max_gb": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000,
+            "default": 30,
+            "description": "Maximum dependency cache size in GiB (0 disables pruning)"
+        },
+        "extra_packages": {
+            "type": "string",
+            "maxLength": 2000,
+            "description": "Exact names of Debian packages, separated by commas or spaces, installed before each runner starts"
         }
     }
 }

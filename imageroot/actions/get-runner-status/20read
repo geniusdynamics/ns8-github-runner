@@ -13,4 +13,4 @@ import sys
 
 import github_runner_conf as conf
 
-json.dump(conf.runner_status(conf.state_dir()), fp=sys.stdout)
+json.dump(conf.instance_status(conf.state_dir()), fp=sys.stdout)

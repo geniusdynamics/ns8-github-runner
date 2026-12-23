@@ -6,9 +6,10 @@
 #
 """Supervisor of the ephemeral GitHub Actions runner.
 
-Main process of github-runner.service, called by systemd as:
+Main process of github-runner.service (slot 1) and github-runner@N.service
+(slot N), called by systemd as:
 
-    run-runner.py RUNTIME_DIR STATE_DIR
+    run-runner.py RUNTIME_DIR STATE_DIR [SLOT]
 
 It repeats one cycle: register a single-use runner on GitHub, run it in a
 container, follow its console, remove what is left. Each container takes one
@@ -16,7 +17,9 @@ job. The console is the only place where the runner reports what it does:
 run.sh exits with code 0 also after a fatal error, so neither the exit code
 nor the systemd state tells whether the runner works.
 
-The outcome is written to state/runner-status.json, shown by the UI.
+The outcome is written to state/runner-status.json, shown by the UI. Slots
+after the first have the slot number in the name of their files, volumes and
+container.
 """
 
 import collections
@@ -36,10 +39,11 @@ import github_runner_api as api  # noqa: E402
 import github_runner_conf as conf  # noqa: E402
 
 PODMAN = "/usr/bin/podman"
-CONTAINER = "github-runner"
 
 # Seconds the runner gets to say "Listening for Jobs"
 START_TIMEOUT = 300
+# The same when the container installs extra packages first
+START_TIMEOUT_PACKAGES = 1200
 # Seconds the runner gets to cancel its job when the service stops
 STOP_TIMEOUT = 60
 # Seconds the runner gets to exit by itself after its job
@@ -114,12 +118,18 @@ def selinux_enabled():
     return os.path.exists("/sys/fs/selinux/enforce")
 
 
-def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=False):
-    """Return (podman command, warning codes) for one runner container."""
-    ephemeral = Path(state_dir) / "ephemeral.env"
+def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=False, slot=1, depcache=None):
+    """Return (podman command, warning codes) for one runner container.
+
+    depcache is the host mount point of runner-depcache, needed when the
+    dependency cache is enabled: the standard cache directories of the slot
+    are bind-mounted from it so they are real directories to every tool.
+    """
+    ephemeral = conf.slot_file(state_dir, conf.EPHEMERAL_FILE, slot)
     if not ephemeral.is_file():
         raise RuntimeError("Missing %s: the runner has not been registered" % ephemeral)
     warnings = []
+    settings = conf.display_settings(env)
 
     args = [
         PODMAN,
@@ -130,7 +140,7 @@ def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=Fal
         "--cgroups=no-conmon",
         # The supervisor already copies the console to the journal
         "--log-driver=none",
-        "--name=%s" % CONTAINER,
+        "--name=%s" % conf.container_name(slot),
         # Map the container's runner user (UID 1000) to the module user so
         # named volumes and (when enabled) the rootless podman.sock are owned
         # by the process without root.
@@ -139,15 +149,29 @@ def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=Fal
         "--env-file=%s" % ephemeral,
         "--env=RUNNER_TOOL_CACHE=/home/runner/_work/_tool",
         "--env=CACHE_MAX_GB=%s" % (env.get("CACHE_MAX_GB") or conf.DEFAULT_CACHE_MAX_GB),
+        "--env=RUNNER_SLOT=%d" % slot,
+        "--env=RUNNER_SLOTS=%d" % settings["runner_slots"],
+        "--env=DEPENDENCY_CACHE=%s" % ("true" if settings["dependency_cache"] else "false"),
+        "--env=DEP_CACHE_MAX_GB=%d" % settings["dep_cache_max_gb"],
+        "--env=EXTRA_PACKAGES=%s" % settings["extra_packages"].replace(",", " "),
         # Shared label (:z): get-configuration and clear-cache mount the same
         # volumes, and a private label (:Z) would take them away from a
         # running job on SELinux nodes.
-        "--volume=runner-cache:/home/runner/_work/_tool:z",
-        "--volume=runner-buildcache:/home/runner/.buildx-cache:z",
+        "--volume=%s:/home/runner/_work/_tool:z" % conf.slot_volume(conf.TOOL_VOLUME, slot),
+        "--volume=%s:/home/runner/.buildx-cache:z" % conf.slot_volume(conf.BUILD_VOLUME, slot),
+        # Also without dependency cache: it holds the lock that keeps
+        # clear-cache away from running jobs
+        "--volume=%s:/home/runner/.depcache:z" % conf.DEP_VOLUME,
         # Image storage of buildah and podman inside the job. It must not be on
         # the overlay of the container; an unnamed volume goes away with it.
         "--volume=/home/runner/.local/share/containers",
     ]
+    if settings["dependency_cache"]:
+        if not depcache:
+            raise RuntimeError("The mount point of the dependency cache volume is missing")
+        slot_dir = os.path.join(depcache, "slot-%d" % slot)
+        for source, target in conf.DEPCACHE_BINDS:
+            args.append("--volume=%s:/home/runner/%s:z" % (os.path.join(slot_dir, source), target))
 
     # Podman refuses to start a container with a limit that systemd has not
     # delegated to the module user: run without the limit and tell it.
@@ -181,6 +205,9 @@ def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=Fal
         # The SELinux type made for containers that run buildah or podman. The
         # default one forbids some of the mounts they need in the container.
         args.append("--security-opt=label=type:container_engine_t")
+        # Slots share a volume: without this each container would write files
+        # with its own MCS categories, which the others cannot read.
+        args.append("--security-opt=label=level:s0")
 
     args.append(runner_image(env))
     return args, warnings
@@ -189,8 +216,8 @@ def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=Fal
 class Status:
     """state/runner-status.json: what the runner is doing right now."""
 
-    def __init__(self, state_dir):
-        self.path = Path(state_dir) / conf.RUNNER_STATUS_FILE
+    def __init__(self, state_dir, slot=1):
+        self.path = conf.slot_file(state_dir, conf.RUNNER_STATUS_FILE, slot)
         old = conf.read_json(self.path)
         jobs = old.get("recent_jobs")
         self.data = {
@@ -256,10 +283,12 @@ class Cycle:
 
 
 class Supervisor:
-    def __init__(self, runtime_dir, state_dir):
+    def __init__(self, runtime_dir, state_dir, slot=1):
         self.runtime_dir = str(runtime_dir)
         self.state_dir = Path(state_dir)
-        self.status = Status(state_dir)
+        self.slot = slot
+        self.last_error = conf.slot_file(state_dir, conf.LAST_ERROR_FILE, slot)
+        self.status = Status(state_dir, slot)
         self.stopping = threading.Event()
         self.stopper = None
         self.failures = 0
@@ -275,7 +304,7 @@ class Supervisor:
         if self.stopper is not None and self.stopper.poll() is None:
             return
         self.stopper = subprocess.Popen(
-            [PODMAN, "stop", "--ignore", "-t", str(STOP_TIMEOUT), CONTAINER],
+            [PODMAN, "stop", "--ignore", "-t", str(STOP_TIMEOUT), conf.container_name(self.slot)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -294,13 +323,13 @@ class Supervisor:
 
     def record_error(self, message):
         try:
-            conf.write_private_text(self.state_dir / "last-error", message.rstrip("\n") + "\n")
+            conf.write_private_text(self.last_error, message.rstrip("\n") + "\n")
         except OSError:
             pass
 
     def clear_error(self):
         try:
-            (self.state_dir / "last-error").unlink()
+            self.last_error.unlink()
         except OSError:
             pass
 
@@ -378,7 +407,7 @@ class Supervisor:
             cycle.listened_at = time.monotonic()
             self.clear_error()
             # The single-use configuration has been consumed
-            conf.ensure_ephemeral(self.state_dir, truncate=True)
+            conf.ensure_ephemeral(self.state_dir, truncate=True, slot=self.slot)
             self.status.update(
                 phase="idle", message="", failures=0, next_retry_at="", github_status="online",
                 github_checked_at=conf.utc_now(),
@@ -405,7 +434,7 @@ class Supervisor:
         self.status.update(github_status=state, github_checked_at=conf.utc_now())
         return state
 
-    def run_container(self, args, session, runner_id):
+    def run_container(self, args, session, runner_id, start_timeout=START_TIMEOUT):
         cycle = Cycle()
         lines = queue.Queue()
         child_env = {k: v for k, v in os.environ.items() if k != "NOTIFY_SOCKET"}
@@ -426,7 +455,7 @@ class Supervisor:
             lines.put(None)
 
         threading.Thread(target=pump, daemon=True).start()
-        deadline = time.monotonic() + START_TIMEOUT
+        deadline = time.monotonic() + start_timeout
         next_check = None
         missed = 0
         while True:
@@ -452,7 +481,7 @@ class Supervisor:
                     self.stop_container()
             elif not cycle.listened:
                 if now > deadline:
-                    cycle.recycled = "The runner did not connect to GitHub in %d seconds." % START_TIMEOUT
+                    cycle.recycled = "The runner did not connect to GitHub in %d seconds." % start_timeout
             elif next_check is None:
                 next_check = now + HEALTH_FIRST
             elif now >= next_check and runner_id:
@@ -484,7 +513,7 @@ class Supervisor:
     def run_cycle(self):
         self.status.update(phase="connecting", message="", job=None, github_status="unknown")
         try:
-            session, record = api.mint_jit_config(self.state_dir)
+            session, record = api.mint_jit_config(self.state_dir, self.slot)
         except api.GitHubError as exc:
             self.fail(str(exc), exc.code)
             return
@@ -499,14 +528,23 @@ class Supervisor:
         try:
             env = dict(os.environ)
             env.update(conf.load_environment(self.state_dir))
+            settings = conf.display_settings(env)
+            depcache = None
+            if settings["dependency_cache"]:
+                depcache = conf.depcache_mountpoint(PODMAN)
+                conf.prepare_depcache_binds(depcache, self.slot)
             args, warnings = build_podman_args(
-                env, self.runtime_dir, self.state_dir, delegated_controllers(), selinux_enabled()
+                env, self.runtime_dir, self.state_dir, delegated_controllers(), selinux_enabled(),
+                self.slot, depcache,
             )
             self.status.update(warnings=warnings)
             for warning in warnings:
                 log("WARNING: %s: this node does not delegate the cgroup controller" % warning)
             if not self.stopping.is_set():
-                cycle, code = self.run_container(args, session, runner_id)
+                packages = settings["extra_packages"]
+                cycle, code = self.run_container(
+                    args, session, runner_id, START_TIMEOUT_PACKAGES if packages else START_TIMEOUT
+                )
         except (OSError, RuntimeError) as exc:
             error = "Cannot run the runner container: %s" % exc
 
@@ -542,7 +580,11 @@ def main(argv):
     runtime_dir = argv[1] if len(argv) > 1 else os.environ.get(
         "XDG_RUNTIME_DIR", "/run/user/%d" % os.geteuid()
     )
-    supervisor = Supervisor(runtime_dir, argv[2] if len(argv) > 2 else conf.state_dir())
+    slot = int(argv[3]) if len(argv) > 3 else 1
+    if slot not in conf.all_slots():
+        log("Invalid slot: %d" % slot)
+        return 2
+    supervisor = Supervisor(runtime_dir, argv[2] if len(argv) > 2 else conf.state_dir(), slot)
     signal.signal(signal.SIGTERM, supervisor.request_stop)
     signal.signal(signal.SIGINT, supervisor.request_stop)
     supervisor.run()

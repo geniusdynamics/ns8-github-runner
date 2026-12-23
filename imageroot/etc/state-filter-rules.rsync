@@ -1,0 +1,14 @@
+#
+# Copyright (C) 2026 Genius Dynamics
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# ns8-github-runner rsync filter rules for clone and move (transfer-state)
+# Syntax: rsync --filter rules, relative to /srv of the transfer container.
+#
+# The module's state files are copied; its cache volumes are not. They hold
+# downloads only, can be large, and every job rebuilds them as needed.
+- /volumes/runner-cache
+- /volumes/runner-buildcache
+- /volumes/runner-depcache
+- /volumes/runner-cache-[2-8]
+- /volumes/runner-buildcache-[2-8]

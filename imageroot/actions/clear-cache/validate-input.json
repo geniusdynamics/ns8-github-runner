@@ -2,7 +2,7 @@
     "$schema": "http://json-schema.org/draft-07/schema#",
     "title": "Clear runner cache",
     "$id": "http://nethserver.org/json-schema/task/input/github-runner/clear-cache",
-    "description": "Purge persistent tool and BuildKit caches and prune unused images",
+    "description": "Purge the persistent tool, dependency and BuildKit caches and prune unused images. Nothing is removed while a job runs.",
     "type": "object",
     "additionalProperties": false,
     "properties": {}
