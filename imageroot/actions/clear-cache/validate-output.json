@@ -3,7 +3,7 @@
     "title": "Clear runner cache result",
     "$id": "http://nethserver.org/json-schema/task/output/github-runner/clear-cache",
     "type": "object",
-    "required": ["cleared_volumes", "pruned_images", "errors"],
+    "required": ["cleared_volumes", "pruned_images", "errors", "job_running", "caches"],
     "properties": {
         "cleared_volumes": {
             "type": "array",
@@ -13,6 +13,18 @@
         "errors": {
             "type": "array",
             "items": { "type": "string" }
+        },
+        "job_running": {
+            "type": "boolean",
+            "description": "A job is running: nothing was cleared"
+        },
+        "caches": {
+            "type": "object",
+            "required": ["tool", "dependency", "build"],
+            "additionalProperties": {
+                "type": "string",
+                "enum": ["cleared", "empty", "skipped", "failed"]
+            }
         }
     }
 }

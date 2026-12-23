@@ -5,129 +5,154 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 
-# Purge the persistent runner-cache and runner-buildcache volumes and prune
-# dangling images of this module user's rootless Podman storage.
+# Purge the persistent cache volumes of all job slots and prune dangling
+# images of this module user's rootless Podman storage. Nothing is removed
+# while a job runs.
 #
-# Volume contents are removed from inside the runner app image with the same
-# keep-id mapping used by the runner. This handles files created by
-# CI jobs (and works where podman unshare find cannot remove mapped files).
-# The podman unshare path is kept as a fallback when the app image is missing.
+# The volumes are emptied by one container of the runner app image, as root of
+# its user namespace. This handles all files created by CI jobs. The podman
+# unshare path is kept as a fallback when the app image is missing.
 
 import json
 import os
 import subprocess
 import sys
 
-VOLUMES = ["runner-cache", "runner-buildcache"]
+import github_runner_conf as conf
+
+# Exit code of flock when a running job holds the lock
+LOCK_BUSY = 75
+# Shorter than a job that starts meanwhile waits for the lock
+CLEAR_TIMEOUT = 600
+
+# Called with the directories to clear. PREPARE differs per environment.
+CLEAR = """for d in "$@"; do
+    PREPARE
+    if find "$d" -mindepth 1 -maxdepth 1 ! -name .lock -exec rm -rf -- {} +
+    then echo "cleared $d"; else echo "failed $d"; fi
+done"""
 
 _ = json.load(sys.stdin)
+base = conf.state_dir()
 image = str(os.environ.get("GITHUB_RUNNER_APP_IMAGE") or "").strip()
-cleared = []
-errors = []
+result = {
+    "cleared_volumes": [],
+    "pruned_images": False,
+    "errors": [],
+    "job_running": False,
+    "caches": {"tool": "empty", "dependency": "empty", "build": "empty"},
+}
+errors = result["errors"]
 
 
-def inspect_mountpoint(vol):
+def run(command, timeout):
+    """Return (exit code, stdout, error text); the exit code is None on timeout."""
     try:
         proc = subprocess.run(
-            ["podman", "volume", "inspect", "--format", "{{.Mountpoint}}", vol],
+            command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=15,
+            timeout=timeout,
         )
-    except Exception as exc:  # noqa: BLE001
-        return None, "inspect %s: %s" % (vol, exc)
-    if proc.returncode != 0:
-        return None, None
-    return proc.stdout.strip(), None
+    except subprocess.TimeoutExpired:
+        return None, "", "no answer in %d seconds" % timeout
+    except OSError as exc:
+        return 127, "", str(exc)
+    return proc.returncode, proc.stdout, proc.stderr.strip()[-300:]
 
 
-def clear_with_container(vol):
-    if not image:
-        return False, "no GITHUB_RUNNER_APP_IMAGE"
-    cmd = [
-        "podman", "run", "--rm", "--network=none",
-        "--userns=keep-id:uid=1000,gid=1000",
-        "--user=1000",
-        # Shared label: a private one (:Z) would lock a running job out
-        "--volume=%s:/data:z" % vol,
-        "--entrypoint", "/bin/sh",
-        image,
-        "-c", "find /data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +",
-    ]
-    try:
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=120,
+def lock_command(directory):
+    return ["flock", "-n", "-x", "-E", str(LOCK_BUSY), directory + "/.lock"]
+
+
+def clear_with_container(volumes):
+    # The lock volume is mounted, and created, also when it is not there yet:
+    # a runner may be starting right now
+    mounts = list(dict.fromkeys(list(volumes) + [conf.DEP_VOLUME]))
+    # The runner user must keep owning a volume that is mounted here first
+    script = 'chown 1000:1000 /data/*; exec "$@"'
+    command = conf.cache_container_args(image, mounts) + [script, "sh"]
+    command += lock_command("/data/" + conf.DEP_VOLUME)
+    command += ["sh", "-c", CLEAR.replace("PREPARE", ":"), "sh"]
+    return run(command + ["/data/" + vol for vol in volumes], CLEAR_TIMEOUT)
+
+
+def clear_with_unshare(volumes):
+    command = ["podman", "unshare"]
+    if conf.DEP_VOLUME in volumes:
+        command += lock_command(volumes[conf.DEP_VOLUME])
+    command += ["sh", "-c", CLEAR.replace("PREPARE", 'chmod -R u+w "$d"'), "sh"]
+    return run(command + list(volumes.values()), CLEAR_TIMEOUT)
+
+
+def clear(volumes):
+    """Empty the volumes; return False when a job holds the lock."""
+    paths = {"/data/" + vol: vol for vol in volumes}
+    code, output, detail = 127, "", ""
+    if image:
+        code, output, detail = clear_with_container(volumes)
+    # Podman could not start the container
+    if code in (125, 126, 127):
+        paths = {path: vol for vol, path in volumes.items()}
+        code, output, detail = clear_with_unshare(volumes)
+    if code == LOCK_BUSY:
+        return False
+    done = set()
+    for line in output.splitlines():
+        outcome, _sep, path = line.partition(" ")
+        if outcome == "cleared" and path in paths:
+            done.add(paths[path])
+    result["cleared_volumes"] = [vol for vol in volumes if vol in done]
+    for vol in volumes:
+        kind = conf.cache_kind(vol)
+        if vol not in done:
+            result["caches"][kind] = "failed"
+            errors.append("clear %s: %s" % (vol, detail))
+        elif result["caches"][kind] == "empty":
+            result["caches"][kind] = "cleared"
+    return True
+
+
+def remove_unused(volumes):
+    """Remove the volumes of the slots that are no longer configured."""
+    count = conf.display_settings(conf.load_environment(base))["runner_slots"]
+    for slot in range(count + 1, conf.MAX_SLOTS + 1):
+        for name in (conf.TOOL_VOLUME, conf.BUILD_VOLUME):
+            vol = conf.slot_volume(name, slot)
+            if vol in volumes:
+                code, _output, detail = run(["podman", "volume", "rm", vol], 60)
+                if code != 0:
+                    errors.append("remove %s: %s" % (vol, detail))
+
+
+def main():
+    # A slot that is no longer configured may still be finishing its job
+    busy = any(conf.runner_status(base, slot)["phase"] == "busy" for slot in conf.all_slots())
+    volumes = {}
+    if not busy:
+        try:
+            volumes = conf.cache_volumes()
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append("list volumes: %s" % exc)
+            result["caches"] = dict.fromkeys(result["caches"], "failed")
+    if busy or (volumes and not clear(volumes)):
+        result["job_running"] = True
+        result["caches"] = dict.fromkeys(result["caches"], "skipped")
+        errors.append(
+            "A job is running: no cache was cleared. Run clear-cache again when the "
+            "runner is idle."
         )
-    except Exception as exc:  # noqa: BLE001
-        return False, str(exc)
-    if proc.returncode == 0:
-        return True, ""
-    return False, (proc.stderr or "").strip()[:300]
+        return
+    remove_unused(volumes)
 
-
-def clear_with_unshare(mountpoint):
-    try:
-        proc = subprocess.run(
-            [
-                "podman", "unshare", "find", mountpoint,
-                "-mindepth", "1", "-maxdepth", "1",
-                "-exec", "rm", "-rf", "--", "{}", "+",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=120,
-        )
-    except Exception as exc:  # noqa: BLE001
-        return False, str(exc)
-    if proc.returncode == 0:
-        return True, ""
-    return False, (proc.stderr or "").strip()[:300]
-
-
-for vol in VOLUMES:
-    mountpoint, inspect_error = inspect_mountpoint(vol)
-    if inspect_error:
-        errors.append(inspect_error)
-        continue
-    if not mountpoint:
-        # Volume has not been created yet (runner never started)
-        continue
-    ok, detail = clear_with_container(vol)
-    if not ok:
-        ok, detail = clear_with_unshare(mountpoint)
-    if ok:
-        cleared.append(vol)
-    else:
-        errors.append("clear %s: %s" % (vol, detail))
-
-pruned_images = False
-try:
     # Dangling images only: keep the pinned runner image and tagged base
     # images cached for the next ephemeral start.
-    prune = subprocess.run(
-        ["podman", "image", "prune", "--force"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=180,
-    )
-    pruned_images = prune.returncode == 0
-    if prune.returncode != 0:
-        errors.append("prune images: %s" % ((prune.stderr or "").strip()[:300]))
-except Exception as exc:  # noqa: BLE001
-    errors.append("prune images: %s" % exc)
+    code, _output, detail = run(["podman", "image", "prune", "--force"], 180)
+    result["pruned_images"] = code == 0
+    if code != 0:
+        errors.append("prune images: %s" % detail)
 
-json.dump(
-    {
-        "cleared_volumes": cleared,
-        "pruned_images": pruned_images,
-        "errors": errors,
-    },
-    fp=sys.stdout,
-)
+
+main()
+json.dump(result, fp=sys.stdout)

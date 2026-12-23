@@ -39,74 +39,52 @@ def unshare_volume_size_mb(mountpoint):
     return 0
 
 
-def cache_sizes():
-    """Return (tool_cache_mb, build_cache_mb).
+# The runner user must keep owning a volume that is mounted here first
+MEASURE = """for d in /data/*; do
+    chown 1000:1000 "$d"
+    echo "${d##*/} $(du -sm "$d" | cut -f1)"
+done"""
+
+
+def volume_sizes():
+    """Return {volume: size in MB} of the existing cache volumes.
 
     Measuring inside the app image gives the same view of the volumes as the
     runner. Some rootless hosts report stale sizes from podman unshare after
     a container deletes files, so that is only a fallback.
     """
-    sizes = {"runner-cache": 0, "runner-buildcache": 0}
-    existing = []
-    for vol in sizes:
-        try:
-            proc = subprocess.run(
-                ["podman", "volume", "exists", vol],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-            )
-        except Exception:
-            proc = None
-        if proc is not None and proc.returncode == 0:
-            existing.append(vol)
-
+    try:
+        volumes = conf.cache_volumes()
+    except Exception:
+        return {}
     image = str(env.get("GITHUB_RUNNER_APP_IMAGE") or "").strip()
-    if image and existing:
-        cmd = [
-            "podman", "run", "--rm", "--network=none",
-            "--userns=keep-id:uid=1000,gid=1000",
-            "--user=1000",
-            "--entrypoint", "/bin/sh",
-        ]
-        shell_parts = []
-        for vol in existing:
-            # Shared label: a private one (:Z) would lock a running job out
-            cmd.extend(["--volume=%s:/vol-%s:z" % (vol, vol)])
-            shell_parts.append("echo -n '%s '; du -sm /vol-%s | cut -f1" % (vol, vol))
-        cmd.extend([image, "-c", "; ".join(shell_parts)])
+    if image and volumes:
         try:
             proc = subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, timeout=30,
+                conf.cache_container_args(image, volumes) + [MEASURE],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=120,
             )
             if proc.returncode == 0:
-                for line in proc.stdout.splitlines():
-                    fields = line.strip().split()
-                    if len(fields) == 2 and fields[0] in sizes and fields[1].isdigit():
-                        sizes[fields[0]] = int(fields[1])
-                return sizes["runner-cache"], sizes["runner-buildcache"]
+                lines = [line.split() for line in proc.stdout.splitlines()]
+                return {f[0]: int(f[1]) for f in lines if len(f) == 2 and f[1].isdigit()}
         except Exception:
             pass
-
-    for vol in existing:
-        try:
-            inspect = subprocess.run(
-                ["podman", "volume", "inspect", "--format", "{{.Mountpoint}}", vol],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, timeout=10,
-            )
-            mountpoint = inspect.stdout.strip() if inspect.returncode == 0 else ""
-            if mountpoint:
-                sizes[vol] = unshare_volume_size_mb(mountpoint)
-        except Exception:
-            pass
-    return sizes["runner-cache"], sizes["runner-buildcache"]
+    return {vol: unshare_volume_size_mb(path) for vol, path in volumes.items()}
 
 
-status = conf.runner_status(base)
-tool_cache_mb, build_cache_mb = cache_sizes()
-jit = conf.read_json(base / "jit-status.json")
+status = conf.instance_status(base)
+cache_mb = {"tool": 0, "build": 0, "dependency": 0}
+for volume, size in volume_sizes().items():
+    cache_mb[conf.cache_kind(volume)] += size
+# The newest registration of all slots
+jit = max(
+    (
+        conf.read_json(conf.slot_file(base, conf.JIT_STATUS_FILE, slot))
+        for slot in range(1, settings["runner_slots"] + 1)
+    ),
+    key=lambda record: str(record.get("last_token_at") or ""),
+)
 
 config = {
     "github_url": settings["github_url"],
@@ -127,9 +105,14 @@ config = {
     "job_cpu_limit": settings["job_cpu_limit"],
     "shm_size_mb": settings["shm_size_mb"],
     "cache_max_gb": settings["cache_max_gb"],
-    "tool_cache_mb": tool_cache_mb,
-    "build_cache_mb": build_cache_mb,
-    "cache_size_mb": tool_cache_mb + build_cache_mb,
+    "runner_slots": settings["runner_slots"],
+    "dependency_cache": settings["dependency_cache"],
+    "dep_cache_max_gb": settings["dep_cache_max_gb"],
+    "extra_packages": settings["extra_packages"],
+    "tool_cache_mb": cache_mb["tool"],
+    "build_cache_mb": cache_mb["build"],
+    "dep_cache_mb": cache_mb["dependency"],
+    "cache_size_mb": sum(cache_mb.values()),
     "configured": conf.is_configured(env, secrets),
     "service_active": status["service_active"],
     "service_state": status["service_state"],
