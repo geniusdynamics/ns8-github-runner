@@ -30,6 +30,7 @@ TCP/UDP port, and no authorization to call another module's actions.
       ├── runner-buildcache[-N] build cache, one per slot (not backed up):
       │                        BuildKit export, nested podman/buildah
       │                        storage (containers), Buildah cache (tmp)
+      ├── runner-buildcache-recovery[-N] fallback build cache (not backed up)
       └── runner-depcache      dependency caches, all slots (not backed up)
 ```
 
@@ -188,6 +189,22 @@ the source instance, which the copy must not remove.
   - When the volume exceeds `cache_max_gb`, the entrypoint empties the BuildKit
     export, `containers/` and `tmp/` contents, keeping those directories.
     `clear-cache` does the same for the build cache volumes of all slots.
+  - `prepare_buildcache_volume(slot)` in `github_runner_conf.py` prepares the
+    canonical volume before each container start. A healthy volume is only
+    inspected and its `containers/` directory is ensured, as before. On a
+    permission or missing-directory error, it tries in order: fixing owner and
+    mode as root of the module user's user namespace with `podman unshare`;
+    the same through a one-shot root-in-userns container of the app image
+    (which can also relabel); removing and recreating the canonical volume;
+    and finally using the recovery volume `runner-buildcache-recovery[-N]` for
+    that slot. The recovery volume is selected in `build_podman_args` for both
+    the `~/.buildx-cache` mount and the `containers/` bind source,
+    `cache_volumes()` lists it, `cache_kind()` classifies it as build,
+    `clear-cache` clears it and removes it with unused slots, and
+    `state-filter-rules.rsync` excludes it from clone/move. The tool and
+    dependency cache volumes are never modified. If all attempts fail, the
+    error includes the volume, the failed attempts and the owner/mode facts of
+    the paths involved where they are readable.
 - `/home/runner/.depcache` -> `runner-depcache`, all slots.
   - The standard directories of npm, Maven, Gradle, Cargo, Yarn, node-gyp and
     Electron are real directories inside `slot-N/` of the volume, bind-mounted

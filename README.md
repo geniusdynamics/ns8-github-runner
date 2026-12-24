@@ -431,6 +431,7 @@ to an empty 0600 file before each GitHub request, so a failed start cannot reuse
 | `state/last-error`, `state/jit-status.json` | last error / last registration | **not included** (transient) |
 | `runner-cache` volume | tool cache (`/home/runner/_work/_tool`) | **not included** (cache) |
 | `runner-buildcache` volume | Build cache of the slot: BuildKit cache export, nested Podman/Buildah images and layers (`containers`), Buildah cache mounts (`tmp`) | **not included** (cache) |
+| `runner-buildcache-recovery` volume | Build cache fallback of the slot (`-recovery-N` for slot N) used only when the canonical volume cannot be repaired or recreated | **not included** (cache) |
 | `runner-depcache` volume | dependency caches (`/home/runner/.depcache`) | **not included** (cache) |
 
 Slot `N` above 1 has its own `ephemeral-N.env`, `runner-status-N.json`, `last-error-N`,
@@ -447,7 +448,7 @@ so the new instance starts with empty caches.
 | :--- | :--- | :--- | :--- |
 | Tool cache | Node, Python, Go … installed by `setup-*` actions, Android SDK | no | none |
 | Dependency cache | downloads and build caches of package managers, browsers | see below | `dep_cache_max_gb`, default 30 |
-| Build cache | `/home/runner/.buildx-cache`: BuildKit export, nested Podman/Buildah images and layers (`containers`), Buildah cache mounts (`tmp`) | no | `cache_max_gb`, default 15, per slot |
+| Build cache | `/home/runner/.buildx-cache`: BuildKit export, nested Podman/Buildah images and layers (`containers`), Buildah cache mounts (`tmp`); recovery volume if the canonical one is unusable | no | `cache_max_gb`, default 15, per slot |
 
 The dependency cache is one volume, `runner-depcache`. Its contents are real directories, never links:
 the directories that package managers use at a standard path under `$HOME` are bind-mounted there by
@@ -484,6 +485,25 @@ are repaired at the next idle start. The build cache of a slot is emptied before
 `cache_max_gb`: the BuildKit export, the nested Podman/Buildah images and layers and the Buildah cache
 mounts go, while the `containers` and `tmp` directories stay in place. Pruning empties bind-mounted cache
 directories instead of removing them.
+
+Before every job the supervisor prepares the canonical build cache volume (`runner-buildcache` or
+`runner-buildcache-N`). A healthy volume is used unchanged. If its `_data` or `containers` directory
+cannot be accessed or created (bad owner or mode left by an older release or a root-in-userns job, or a
+missing `_data` under an unwritable volume directory), the supervisor repairs the owner and mode as root
+of the module user's namespace (`podman unshare`), retries with the app image as a root-in-userns helper,
+then discards and recreates the empty canonical volume. If the canonical volume is still unusable it
+uses the recovery volume `runner-buildcache-recovery` (`runner-buildcache-recovery-N` for slot N) for
+that slot. The tool cache and dependency cache volumes are never touched. **Clear cache** and the sizes
+in Settings include the recovery volume, and a clone or move never copies it. The recovery volume is
+created on demand in the module user's default storage; it is not declared in `org.nethserver.volumes`
+for additional-disk placement.
+If the journal shows `WARNING: using recovery build cache volume ...`, the slot works from the recovery
+volume; the broken canonical volume is left in place. Only when the canonical volume is owned by host
+`root` (outside the module user's namespace) can the module not repair or remove it. Nothing else is
+needed, but to reclaim its disk space later remove it once on the node as root, for example
+`rm -rf /home/github-runner1/.local/share/containers/storage/volumes/runner-buildcache` followed by
+`runagent -m github-runner1 podman volume rm -f runner-buildcache` (for slot N use the matching `-N`
+volume).
 
 The Settings page shows the size of the three caches. Clear them all and remove dangling container images
 of this module user with the **Clear cache** button or:
@@ -585,6 +605,15 @@ remove-module --no-preserve github-runner1
 - **A build still downloads on every job**: check that the workflow did not set `TMPDIR` away from the
   default, that it did not pass `--root` to `podman`, or that the slot's build cache was not just
   cleared or pruned over `cache_max_gb`. Builds in different slots do not share images.
+- **`Cannot run the runner container: [Errno 13] Permission denied:
+  '/home/github-runner1/.local/share/containers/storage/volumes/runner-buildcache/_data'`** (or the
+  same for `-N`): the build cache volume has a wrong owner or mode or its `_data` is missing under an
+  unwritable volume directory. Update to this release: the supervisor repairs it, recreates it, or
+  switches the slot to `runner-buildcache-recovery[-N]` automatically. Check the journal for
+  `WARNING: using recovery build cache volume` and see [Cache management](#cache-management). If the
+  status error still includes `owner=` and `mode=` facts, only a host-root-owned volume outside the
+  module user's namespace needs the one-time host command described there; nothing in the tool or
+  dependency caches is affected.
 - **`podman --runroot "$XDG_RUNTIME_DIR/..."` failed with permission denied**: `XDG_RUNTIME_DIR` is
   now set to `/home/runner/.run/user/1000`, a writable 0700 directory of the job. Older releases of the
   module left it empty; update the module, or use `$RUNNER_TEMP`.

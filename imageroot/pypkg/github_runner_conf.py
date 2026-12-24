@@ -22,6 +22,7 @@ import re
 import subprocess
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -43,6 +44,10 @@ MAX_EXTRA_PACKAGES = 50
 TOOL_VOLUME = "runner-cache"
 BUILD_VOLUME = "runner-buildcache"
 DEP_VOLUME = "runner-depcache"
+# A build cache volume that cannot be repaired or recreated is replaced by
+# this second volume for the same slot. It holds the same data and is only
+# created when the canonical volume is unusable.
+BUILD_RECOVERY_VOLUME = BUILD_VOLUME + "-recovery"
 
 # Directories under $HOME that package managers use by default and that are
 # bind-mounted from the directory of one slot in the dependency cache volume:
@@ -830,6 +835,132 @@ def prepare_buildcache(mountpoint):
     return path
 
 
+def build_volume_candidates(slot=1):
+    """Return the build cache volumes of a slot: canonical, then recovery."""
+    return [
+        slot_volume(BUILD_VOLUME, slot),
+        slot_volume(BUILD_RECOVERY_VOLUME, slot),
+    ]
+
+
+def path_facts(path):
+    """Describe the owner and mode of a path and its parent for errors."""
+    parts = []
+    path = str(path or "")
+    for item in (path, os.path.dirname(path.rstrip("/"))):
+        if not item or item in parts:
+            continue
+        try:
+            st = os.stat(item)
+            parts.append("%s owner=%d:%d mode=%04o" % (
+                item, st.st_uid, st.st_gid, st.st_mode & 0o7777))
+        except OSError as exc:
+            parts.append("%s: %s" % (item, exc))
+    return ", ".join(parts)
+
+
+def _repair_buildcache_unshare(mountpoint, podman_cmd):
+    """Fix the volume directory owner and mode as root of the user namespace."""
+    volume_dir = os.path.dirname(mountpoint.rstrip("/"))
+    script = (
+        'set -e; chmod 0755 "$1" 2>/dev/null || true; '
+        'if [ -d "$2" ]; then chmod 0755 "$2" 2>/dev/null || true; fi; '
+        'mkdir -p "$2/containers"; chmod 0755 "$2" "$2/containers"; '
+        'chown -R 0:0 "$1" "$2"'
+    )
+    proc = subprocess.run(
+        [podman_cmd, "unshare", "sh", "-c", script, "sh", volume_dir, mountpoint],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "").strip()[-300:] or
+                           "podman unshare exited %d" % proc.returncode)
+
+
+def _repair_buildcache_container(volume, image, podman_cmd):
+    """Create containers/ and set it to the runner UID from a root-in-userns helper."""
+    name = "github-runner-buildcache-repair-%d-%s" % (os.getpid(), uuid.uuid4().hex[:8])
+    script = (
+        'set -e; mkdir -p "/data/%s/containers"; '
+        'chmod 0755 "/data/%s" "/data/%s/containers"; '
+        'chown -R 1000:1000 "/data/%s" "/data/%s/containers"'
+    ) % ((volume,) * 5)
+    command = [
+        podman_cmd, "run", "--rm", "--network=none",
+        "--userns=keep-id:uid=1000,gid=1000", "--user=0",
+        "--security-opt=label=level:s0",
+        "--name=%s" % name,
+        "--volume=%s:/data/%s:z" % (volume, volume),
+        "--entrypoint=/bin/sh", image, "-c", script,
+    ]
+    code, _output, detail = run_cache_container(command, name, 120)
+    if code != 0:
+        raise RuntimeError(detail or "helper container exited %s" % code)
+
+
+def _recreate_buildcache_volume(volume, podman_cmd):
+    """Discard a broken build cache volume and create an empty one."""
+    rm = subprocess.run(
+        [podman_cmd, "volume", "rm", "-f", volume],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60,
+    )
+    if rm.returncode != 0:
+        raise RuntimeError("volume rm: %s" % ((rm.stderr or rm.stdout or "").strip()[-200:]))
+    create = subprocess.run(
+        [podman_cmd, "volume", "create", volume],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60,
+    )
+    if create.returncode != 0:
+        raise RuntimeError("volume create: %s" % ((create.stderr or create.stdout or "").strip()[-200:]))
+    mountpoint = volume_mountpoint(volume, podman_cmd)
+    prepare_buildcache(mountpoint)
+    return mountpoint
+
+
+def prepare_buildcache_volume(slot=1, podman_cmd="podman", app_image=""):
+    """Return (volume, mountpoint) of a usable build cache for one slot.
+
+    A healthy volume is used unchanged. If the host cannot create or access
+    containers/ inside it (bad owner or mode on _data or the volume
+    directory, or a missing _data under an unwritable parent), repair the
+    ownership and mode as root of the module user's namespace, optionally
+    from a helper container of the app image, then recreate the volume. If
+    the canonical volume is still unusable, use the recovery volume for the
+    slot. Never touches the tool or dependency cache volumes.
+    """
+    errors = []
+    for volume in build_volume_candidates(slot):
+        mountpoint = None
+        try:
+            mountpoint = volume_mountpoint(volume, podman_cmd)
+            try:
+                prepare_buildcache(mountpoint)
+                return volume, mountpoint
+            except OSError as exc:
+                errors.append("%s: %s (%s)" % (volume, exc, path_facts(mountpoint)))
+            repairs = [("unshare", lambda: _repair_buildcache_unshare(mountpoint, podman_cmd))]
+            if app_image:
+                repairs.append(("container", lambda: _repair_buildcache_container(volume, app_image, podman_cmd)))
+            for label, repair in repairs:
+                try:
+                    repair()
+                    prepare_buildcache(mountpoint)
+                    return volume, mountpoint
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    errors.append("%s repair %s: %s (%s)" % (
+                        volume, label, exc, path_facts(mountpoint)))
+            try:
+                mountpoint = _recreate_buildcache_volume(volume, podman_cmd)
+                return volume, mountpoint
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                errors.append("%s recreate: %s (%s)" % (volume, exc, path_facts(mountpoint)))
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            errors.append("%s: %s" % (volume, exc))
+    raise RuntimeError(
+        "Cannot prepare a usable build cache volume for slot %d: %s" % (slot, " | ".join(errors))
+    )
+
+
 def prepare_depcache_binds(mountpoint, slot=1):
     """Create the directories that are bind-mounted into the container of a slot."""
     slot_dir = os.path.join(mountpoint, "slot-%d" % slot)
@@ -852,7 +983,10 @@ def cache_volumes():
         check=True,
     )
     found = dict(line.split(None, 1) for line in proc.stdout.splitlines() if " " in line)
-    names = [slot_volume(v, slot) for v in (TOOL_VOLUME, BUILD_VOLUME) for slot in all_slots()]
+    names = []
+    for slot in all_slots():
+        names.append(slot_volume(TOOL_VOLUME, slot))
+        names.extend(build_volume_candidates(slot))
     return {name: found[name] for name in names + [DEP_VOLUME] if name in found}
 
 

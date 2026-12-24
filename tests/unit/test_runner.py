@@ -362,6 +362,15 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(codes(extra_packages=",".join(many)), [("extra_packages", "invalid_extra_packages")])
         self.assertEqual(codes(extra_packages=" ".join(many[:50] + many[:1])), [])
 
+    def test_build_volume_candidates_and_kind(self):
+        self.assertEqual(conf.build_volume_candidates(1),
+                         ["runner-buildcache", "runner-buildcache-recovery"])
+        self.assertEqual(conf.build_volume_candidates(2),
+                         ["runner-buildcache-2", "runner-buildcache-recovery-2"])
+        self.assertEqual(conf.cache_kind("runner-buildcache"), "build")
+        self.assertEqual(conf.cache_kind("runner-buildcache-recovery"), "build")
+        self.assertEqual(conf.cache_kind("runner-buildcache-recovery-8"), "build")
+
     def test_files_of_all_slots_are_cleared(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -656,6 +665,20 @@ class RunRunnerTests(unittest.TestCase):
             self.mod.network_args(find=none, exists=lambda p: p == "/usr/libexec/podman/slirp4netns"),
             ["--network=slirp4netns:mtu=1500"])
 
+    def test_build_args_use_the_selected_build_volume_for_both_mounts(self):
+        env = {"GITHUB_RUNNER_APP_IMAGE": "x"}
+        net = ["--network=pasta:--mtu,1500"]
+        (self.state / "ephemeral-2.env").write_text("ENCODED_JIT_CONFIG=abc\n")
+        args, _warnings = self.mod.build_podman_args(
+            env, "/run/user/1", self.state, slot=2, depcache="/dep",
+            buildcache="/volumes/runner-buildcache-recovery-2",
+            build_volume="runner-buildcache-recovery-2", network=net)
+        self.assertIn("--volume=runner-buildcache-recovery-2:/home/runner/.buildx-cache:z", args)
+        self.assertIn(
+            "--volume=/volumes/runner-buildcache-recovery-2/containers:"
+            "/home/runner/.local/share/containers:z", args)
+        self.assertNotIn("--volume=runner-buildcache-2:/home/runner/.buildx-cache:z", args)
+
     def test_invalid_slot_is_refused(self):
         self.assertEqual(self.mod.main(["run-runner.py", "/run/user/1", str(self.state), "9"]), 2)
 
@@ -924,6 +947,26 @@ class SupervisorTests(unittest.TestCase):
                       % (self.base / "buildcache-mp"), args)
         self.assertTrue((self.base / "buildcache-mp" / "containers").is_dir())
 
+    def test_cycle_uses_recovery_build_volume_for_both_mounts(self):
+        actual = conf.prepare_buildcache_volume
+        called = []
+        conf.prepare_buildcache_volume = lambda slot=1, podman_cmd="podman", app_image="": (
+            called.append(slot) or ("runner-buildcache-recovery", str(self.base / "recovery-bc"))
+        )
+        try:
+            self.cycle("""
+                printf '%%s\\n' "$@" > %s/args
+                exit 1
+            """ % self.base)
+        finally:
+            conf.prepare_buildcache_volume = actual
+        self.assertEqual(called, [1])
+        args = (self.base / "args").read_text().splitlines()
+        self.assertIn("--volume=runner-buildcache-recovery:/home/runner/.buildx-cache:z", args)
+        self.assertIn("--volume=%s/containers:/home/runner/.local/share/containers:z"
+                      % (self.base / "recovery-bc"), args)
+        self.assertNotIn("--volume=runner-buildcache:/home/runner/.buildx-cache:z", args)
+
     def test_no_bind_mounts_without_dependency_cache(self):
         write_env(self.base / "environment", dict(
             conf.load_environment(self.base), DEPENDENCY_CACHE="false"))
@@ -1006,6 +1049,264 @@ class SupervisorTests(unittest.TestCase):
         self.assertTrue((self.base / "runner-status.json").exists())
         conf.prepare_state(self.base, new_identity=True)
         self.assertFalse((self.base / "runner-status.json").exists())
+
+
+FAKE_RECOVERY_PODMAN = r"""#!__PY__
+import os, shutil, sys
+from pathlib import Path
+
+root = Path(__ROOT__)
+vols = root / "volumes"
+log = root / "podman.log"
+args = sys.argv[1:]
+with log.open("a") as fp:
+    fp.write(" ".join(args) + "\n")
+fail = set((root / "fail").read_text().split()) if (root / "fail").exists() else set()
+
+
+def chmod_tree(path, mode=0o755):
+    path = Path(path)
+    if not path.exists() or path.is_symlink():
+        return
+    try:
+        os.chmod(str(path), mode)
+    except OSError:
+        return
+    if path.is_dir():
+        try:
+            entries = list(path.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            chmod_tree(entry, mode)
+
+
+def prepare_store(vol):
+    vdir = vols / vol
+    if not vdir.exists():
+        return False
+    chmod_tree(vdir)
+    mount = vdir / "_data"
+    mount.mkdir(exist_ok=True)
+    os.chmod(str(mount), 0o755)
+    (mount / "containers").mkdir(exist_ok=True)
+    os.chmod(str(mount / "containers"), 0o755)
+    return True
+
+
+if args[:2] == ["volume", "inspect"]:
+    vol = args[-1]
+    path = vols / vol
+    if ("inspect:" + vol) in fail or not path.exists():
+        sys.exit(1)
+    print(path / "_data")
+    sys.exit(0)
+if args[:2] == ["volume", "create"]:
+    vol = args[-1]
+    if "create" in fail or ("create:" + vol) in fail:
+        print("cannot create volume", file=sys.stderr)
+        sys.exit(1)
+    path = vols / vol
+    if path.exists():
+        print("volume exists", file=sys.stderr)
+        sys.exit(1)
+    (path / "_data").mkdir(parents=True)
+    sys.exit(0)
+if args[:2] == ["volume", "rm"]:
+    vol = args[-1]
+    if "rm" in fail or ("rm:" + vol) in fail:
+        print("volume in use or permission denied", file=sys.stderr)
+        sys.exit(1)
+    path = vols / vol
+    if path.exists():
+        chmod_tree(path)
+        shutil.rmtree(str(path))
+    sys.exit(0)
+if args[0] == "unshare":
+    if "unshare" in fail:
+        print("unshare repair denied", file=sys.stderr)
+        sys.exit(1)
+    vol_dir, mount = Path(args[-2]), Path(args[-1])
+    if not vol_dir.exists():
+        print("no volume directory", file=sys.stderr)
+        sys.exit(1)
+    chmod_tree(vol_dir)
+    mount.mkdir(parents=True, exist_ok=True)
+    os.chmod(str(mount), 0o755)
+    (mount / "containers").mkdir(exist_ok=True)
+    os.chmod(str(mount / "containers"), 0o755)
+    sys.exit(0)
+if args[0] == "run":
+    if "run" in fail:
+        print("helper container denied", file=sys.stderr)
+        sys.exit(1)
+    vol = None
+    for arg in args:
+        if arg.startswith("--volume="):
+            vol = arg[len("--volume="):].split(":", 1)[0]
+            break
+    if vol is None or not prepare_store(vol):
+        print("helper cannot mount volume", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
+print("unexpected podman call: " + " ".join(args), file=sys.stderr)
+sys.exit(2)
+"""
+
+
+@unittest.skipIf(os.geteuid() == 0, "permission checks need an unprivileged test user")
+class BuildCacheRecoveryTests(unittest.TestCase):
+    """Recovery of a broken build cache volume without host commands."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.vols = self.root / "volumes"
+        self.vols.mkdir()
+        self.podman = self.root / "podman"
+        script = FAKE_RECOVERY_PODMAN.replace("__PY__", sys.executable).replace(
+            "__ROOT__", repr(str(self.root)))
+        self.podman.write_text(script)
+        self.podman.chmod(0o755)
+        self.calls = ""
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def fake(self, fails=()):
+        (self.root / "fail").write_text("\n".join(fails) + ("\n" if fails else ""))
+
+    @property
+    def log(self):
+        path = self.root / "podman.log"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def volume(self, name, data=True, mode=0o755, marker=None):
+        vdir = self.vols / name
+        (vdir / "_data").mkdir(parents=True)
+        if marker is not None:
+            (vdir / "_data" / marker).write_text(marker)
+        os.chmod(str(vdir), 0o755)
+        if data:
+            os.chmod(str(vdir / "_data"), mode)
+        return vdir
+
+    def prepare(self, slot=1, image="app:1"):
+        return conf.prepare_buildcache_volume(slot, str(self.podman), image)
+
+    def test_healthy_volume_is_used_unchanged(self):
+        vdir = self.volume("runner-buildcache", marker="existing")
+        (vdir / "_data" / "containers").mkdir()
+        (vdir / "_data" / "containers" / "layer").write_text("keep")
+        volume, mountpoint = self.prepare()
+        self.assertEqual(volume, "runner-buildcache")
+        self.assertEqual(mountpoint, str(vdir / "_data"))
+        self.assertEqual((vdir / "_data" / "containers" / "layer").read_text(), "keep")
+        self.assertEqual(self.log, ["volume inspect --format {{.Mountpoint}} runner-buildcache"])
+
+    def test_missing_volume_is_created(self):
+        self.fake()
+        volume, mountpoint = self.prepare()
+        self.assertEqual(volume, "runner-buildcache")
+        self.assertEqual(mountpoint, str(self.vols / "runner-buildcache" / "_data"))
+        self.assertTrue((Path(mountpoint) / "containers").is_dir())
+        self.assertEqual(self.log, [
+            "volume inspect --format {{.Mountpoint}} runner-buildcache",
+            "volume create runner-buildcache",
+            "volume inspect --format {{.Mountpoint}} runner-buildcache",
+        ])
+
+    def test_bad_mode_is_repaired_in_the_user_namespace(self):
+        self.fake()
+        vdir = self.volume("runner-buildcache", mode=0o000, marker="keep")
+        volume, mountpoint = self.prepare()
+        self.assertEqual(volume, "runner-buildcache")
+        self.assertEqual(mountpoint, str(vdir / "_data"))
+        self.assertEqual(oct((vdir / "_data").stat().st_mode & 0o777), "0o755")
+        self.assertTrue((vdir / "_data" / "containers").is_dir())
+        self.assertEqual((vdir / "_data" / "keep").read_text(), "keep")
+        self.assertTrue(any(line.startswith("unshare sh -c") for line in self.log), self.log)
+        self.assertFalse(any(line.startswith(("volume rm", "volume create")) for line in self.log))
+
+    def test_missing_data_under_unwritable_parent_is_repaired(self):
+        self.fake()
+        vdir = self.vols / "runner-buildcache"
+        vdir.mkdir()
+        os.chmod(str(vdir), 0o555)
+        volume, mountpoint = self.prepare()
+        self.assertEqual(volume, "runner-buildcache")
+        self.assertEqual(mountpoint, str(vdir / "_data"))
+        self.assertTrue((vdir / "_data" / "containers").is_dir())
+        self.assertEqual(oct(vdir.stat().st_mode & 0o777), "0o755")
+        self.assertTrue(any(line.startswith("unshare sh -c") for line in self.log))
+
+    def test_bad_owner_is_repaired_by_the_app_image_helper(self):
+        self.fake(["unshare"])
+        vdir = self.volume("runner-buildcache", mode=0o000, marker="keep")
+        volume, mountpoint = self.prepare(image="app:1")
+        self.assertEqual(volume, "runner-buildcache")
+        self.assertEqual(mountpoint, str(vdir / "_data"))
+        self.assertTrue((vdir / "_data" / "containers").is_dir())
+        self.assertEqual((vdir / "_data" / "keep").read_text(), "keep")
+        runs = [line for line in self.log if line.startswith("run ")]
+        self.assertEqual(len(runs), 1)
+        self.assertIn("--userns=keep-id:uid=1000,gid=1000", runs[0])
+        self.assertIn("--user=0", runs[0])
+        self.assertIn("--volume=runner-buildcache:/data/runner-buildcache:z", runs[0])
+        self.assertIn("chown -R 1000:1000", runs[0])
+
+    def test_unusable_volume_is_recreated_when_removable(self):
+        self.fake(["unshare", "run"])
+        vdir = self.volume("runner-buildcache", mode=0o000, marker="old")
+        volume, mountpoint = self.prepare()
+        self.assertEqual(volume, "runner-buildcache")
+        self.assertEqual(mountpoint, str(vdir / "_data"))
+        self.assertTrue((vdir / "_data" / "containers").is_dir())
+        self.assertFalse((vdir / "_data" / "old").exists())
+        self.assertIn("volume rm -f runner-buildcache", self.log)
+        self.assertEqual(self.log.count("volume create runner-buildcache"), 1)
+
+    def test_unremovable_volume_uses_the_recovery_volume_for_the_slot(self):
+        # The tool and dependency caches must not be touched at all
+        tool = self.volume("runner-cache", marker="tool")
+        dep = self.volume("runner-depcache", marker="dep")
+        bad = self.volume("runner-buildcache", mode=0o000, marker="bad")
+        self.fake(["unshare", "run", "rm"])
+        volume, mountpoint = self.prepare(slot=1)
+        self.assertEqual(volume, "runner-buildcache-recovery")
+        self.assertEqual(mountpoint, str(self.vols / "runner-buildcache-recovery" / "_data"))
+        self.assertTrue((Path(mountpoint) / "containers").is_dir())
+        # The broken canonical volume is left as it was; no host repair needed
+        self.assertEqual(oct((bad / "_data").stat().st_mode & 0o777), "0o0")
+        os.chmod(str(bad / "_data"), 0o755)
+        self.assertEqual((bad / "_data" / "bad").read_text(), "bad")
+        self.assertEqual((tool / "_data" / "tool").read_text(), "tool")
+        self.assertEqual((dep / "_data" / "dep").read_text(), "dep")
+        self.assertFalse(any("runner-cache" in line or "runner-depcache" in line for line in self.log))
+        self.assertIn("volume create runner-buildcache-recovery", self.log)
+
+    def test_recovery_volume_is_named_per_slot(self):
+        self.volume("runner-buildcache-recovery", marker="slot1 recovery")
+        self.volume("runner-buildcache-2", mode=0o000)
+        self.fake(["unshare", "run", "rm"])
+        volume, mountpoint = self.prepare(slot=2)
+        self.assertEqual(volume, "runner-buildcache-recovery-2")
+        self.assertTrue(mountpoint.endswith("runner-buildcache-recovery-2/_data"))
+        self.assertTrue((Path(mountpoint) / "containers").is_dir())
+        self.assertEqual(conf.build_volume_candidates(2),
+                         ["runner-buildcache-2", "runner-buildcache-recovery-2"])
+
+    def test_unrecoverable_error_reports_owner_and_mode(self):
+        bad = self.volume("runner-buildcache", mode=0o000)
+        self.fake(["unshare", "run", "rm", "create:runner-buildcache-recovery"])
+        with self.assertRaises(RuntimeError) as ctx:
+            self.prepare(slot=1)
+        message = str(ctx.exception)
+        self.assertIn("runner-buildcache", message)
+        self.assertIn("runner-buildcache-recovery", message)
+        self.assertIn(str(bad / "_data"), message)
+        self.assertIn("owner=", message)
+        self.assertIn("mode=0000", message)
 
 
 FAKE_SYSTEMCTL = """#!/bin/bash
@@ -1238,7 +1539,8 @@ class HostTests(unittest.TestCase):
         self.configure(RUNNER_SLOTS="2", EXTRA_PACKAGES="ffmpeg")
         megabyte = 1024 * 1024
         for name, size in (("runner-cache", 3), ("runner-cache-2", 4), ("runner-cache-5", 5),
-                           ("runner-buildcache", 6), ("runner-buildcache-2", 7), ("runner-depcache", 8)):
+                           ("runner-buildcache", 6), ("runner-buildcache-2", 7),
+                           ("runner-buildcache-recovery", 20), ("runner-depcache", 8)):
             self.volume(name, size * megabyte)
         for slot, when in ((1, "2026-01-01"), (2, "2026-01-02"), (3, "2026-01-03")):
             conf.write_private_json(conf.slot_file(self.base, "jit-status.json", slot),
@@ -1248,7 +1550,11 @@ class HostTests(unittest.TestCase):
                 (self.root / "no-image").touch()
             config = self.action("get-configuration")
             self.assertAlmostEqual(config["tool_cache_mb"], 12, delta=3)
-            self.assertAlmostEqual(config["build_cache_mb"], 13, delta=2)
+            # du -sm rounds each volume up by up to 1 MiB; the build cache has
+            # three volumes: 6 + 7 MiB and the 20 MiB recovery volume. Without
+            # the recovery volume the sum would be about 13-16 MB.
+            self.assertAlmostEqual(config["build_cache_mb"], 33, delta=6)
+            self.assertGreaterEqual(config["build_cache_mb"], 28)
             self.assertAlmostEqual(config["dep_cache_mb"], 8, delta=1)
             self.assertEqual(config["cache_size_mb"],
                              config["tool_cache_mb"] + config["build_cache_mb"] + config["dep_cache_mb"])
@@ -1328,6 +1634,26 @@ class HostTests(unittest.TestCase):
         for gone in ("blob", ".hidden"):
             self.assertFalse((build / gone).exists(), gone)
 
+    def test_clear_cache_handles_recovery_build_volume(self):
+        self.configure(RUNNER_SLOTS="1")
+        self.slot(1, "idle")
+        recovery = self.volumes / "runner-buildcache-recovery"
+        (recovery / "containers" / "storage").mkdir(parents=True)
+        (recovery / "containers" / "storage" / "deep").write_text("x")
+        (recovery / "tmp").mkdir()
+        (recovery / "blob").write_text("x")
+        unused = self.volume("runner-buildcache-recovery-3")
+        result = self.action("clear-cache")
+        self.assertEqual(result["errors"], [])
+        self.assertIn("runner-buildcache-recovery", result["cleared_volumes"])
+        self.assertIn("runner-buildcache-recovery-3", result["cleared_volumes"])
+        self.assertEqual(result["caches"]["build"], "cleared")
+        self.assertTrue((recovery / "containers").is_dir())
+        self.assertEqual(list((recovery / "containers").iterdir()), [])
+        self.assertTrue((recovery / "tmp").is_dir())
+        self.assertFalse((recovery / "blob").exists())
+        self.assertFalse(unused.exists())
+
     def test_clear_cache_uses_a_named_container(self):
         self.volume("runner-cache")
         self.slot(1, "idle")
@@ -1341,7 +1667,8 @@ class HostTests(unittest.TestCase):
         patterns = [line.split(None, 1)[1] for line in rules if line.startswith("- ")]
         self.assertEqual(patterns, [
             "/volumes/runner-cache", "/volumes/runner-buildcache", "/volumes/runner-depcache",
-            "/volumes/runner-cache-[2-8]", "/volumes/runner-buildcache-[2-8]",
+            "/volumes/runner-cache-[2-8]", "/volumes/runner-buildcache-*",
+            "/volumes/runner-buildcache-recovery", "/volumes/runner-buildcache-recovery-[2-8]",
         ])
         if not shutil.which("rsync"):
             self.skipTest("rsync is not installed")
@@ -1350,6 +1677,8 @@ class HostTests(unittest.TestCase):
             files = ["state/environment", "state/passwords.env", "state/ephemeral.env",
                      "volumes/runner-cache/f", "volumes/runner-cache-2/f", "volumes/runner-depcache/f",
                      "volumes/runner-buildcache/f", "volumes/runner-buildcache-8/f",
+                     "volumes/runner-buildcache-recovery/f",
+                     "volumes/runner-buildcache-recovery-2/f",
                      "volumes/other-volume/f"]
             for name in files:
                 (src / name).parent.mkdir(parents=True, exist_ok=True)
