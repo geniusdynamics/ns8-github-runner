@@ -25,8 +25,11 @@ over worker nodes.
   `/var/run/docker.sock` so workflows can use the Docker CLI and BuildKit for image builds.
   Off by default; see the security section before enabling it.
 - **Persistent local caches**: package manager downloads, language build caches, Playwright browsers,
-  the tool cache and the BuildKit cache survive ephemeral containers, are excluded from NS8 backups,
-  and are visible (and purgeable) from the UI. No workflow change is needed.
+  the tool cache, the BuildKit cache and the images and layers built by nested `podman build` /
+  `buildah` survive ephemeral containers, are excluded from NS8 backups, and are visible (and
+  purgeable) from the UI. No workflow change is needed.
+- **Network that works on jumbo-MTU nodes**: the job's rootless network uses a 1500-byte MTU and TCP
+  path-MTU probing, instead of Podman's 65520-byte default that makes large downloads stall.
 - **Extra packages**: name the Debian packages that every job needs.
 - **Resource limits per job**: CPU, memory and `/dev/shm` size; size limits for the caches.
 - **No exposed ports**: the runner only makes outbound HTTPS connections. Traefik, firewall
@@ -42,6 +45,8 @@ over worker nodes.
   the container registries used by your workflows.
 - A **dedicated worker node** is strongly recommended for CI runners. Never attach this runner to
   a public repository: workflow code from forks can execute on the node.
+- A current node kernel is recommended. Kernel `5.14.0-611.55.1.el9_7` has a libuv/overlayfs
+  `ETXTBSY` race that fails nested builds; see [Troubleshooting](#troubleshooting).
 
 The runner application is pinned in the module image (`actions/runner` **2.339.1**, Ubuntu 24.04
 base). Jobs find the usual tools: git, git-lfs, a C/C++ toolchain, Python 3, jq, rsync, the GitHub
@@ -294,8 +299,9 @@ slots can both use port 5432, because each job has its own network.
           PGPASSWORD: ci
 ```
 
-The database and its image are deleted with the job, so the image is pulled each time. The included
-client tools are version 16; for a newer server run `pg_dump` inside its container.
+The database container is deleted with the job. Its image stays in the persistent Podman store of the
+slot, so only the first job of a slot pulls it. The included client tools are version 16; for a newer
+server run `pg_dump` inside its container.
 
 With the **Podman socket** exposed, `docker run` starts the container next to the job, not inside it. A
 published port (`-p 5432:5432`) is then **not** reachable at `127.0.0.1` from the job. Use the recipe
@@ -314,16 +320,40 @@ without extra privileges. The `build-images.sh` script of an NS8 module runs as 
           ./build-images.sh
 ```
 
-They run inside the job container and their images are deleted with it, so each job pulls its base
-images again. Containers started by a job share its network: ports need no publishing.
+The nested Podman/Buildah store (`/home/runner/.local/share/containers`) is the `containers` directory
+of the slot's build cache volume, not the ephemeral overlay of the job. Pulled base images, built images,
+layers and the Buildah cache stay for later jobs of the same slot, so a build of an unchanged project is
+warm. Containers and networks left by a finished job are removed before the next job. The store counts
+towards the slot's build cache size (`cache_max_gb`, default 15 GB): when it is exceeded before a job,
+or **Clear cache** is run, the BuildKit export and the nested images and layers are emptied. Other slots
+have their own store. Containers started by a job share its network: ports need no publishing.
 
 **Keep the default storage.** Do not pass `--root` (or set `graphroot`) to a directory such as
 `$HOME/ci-images`: the file system of the job container is an overlay, and Podman cannot put another
-overlay on it. The default storage is a volume made for this.
+overlay on it. The default storage is the persistent directory described above.
 
-### Image builds with warm layers
+#### Build cache mounts and the npm cache
 
-To keep base images and layers between jobs, build on the node: enable **Expose rootless Podman socket to
+`TMPDIR` is `/home/runner/.buildx-cache/tmp`, on the slot's build cache volume, so Buildah's
+`--mount=type=cache` directories persist between jobs of the slot:
+
+```dockerfile
+FROM node:24-slim
+WORKDIR /app
+RUN --mount=type=cache,target=/root/.npm npm ci --prefer-offline --no-audit --no-fund
+```
+
+On the first build the npm cache mount is empty. The runner seeds
+`$TMPDIR/buildah-cache-$(id -u)/root/.npm` from the slot's persistent `~/.npm` once, when that mount is
+absent or empty, and never overwrites a populated Buildah cache. Steps that ran `npm ci` in the job
+before the build, or an earlier build, therefore warm it. A cold project still downloads everything:
+allow `timeout-minutes: 120` on image-building jobs and `60` on image-publishing jobs. Workflows can
+call `ns8-runner-prepare-build` themselves after populating `~/.npm` (it does nothing when the Buildah
+cache is already seeded). Keep `TMPDIR` as provided: a workflow that sets its own loses these caches.
+
+### Image builds with the Docker socket
+
+Alternatively, build on the node through the Podman socket: enable **Expose rootless Podman socket to
 jobs** (read [Security](#security) first). The node has no Docker engine, but `docker build`,
 `docker compose build` and `docker buildx build` then work as they do with Docker:
 
@@ -340,10 +370,10 @@ Podman has no built-in BuildKit, so the runner keeps a builder container (`build
 in the storage of the module user. It stays up between jobs, holds the layer cache and serves all slots.
 
 A build can also export its cache to `/home/runner/.buildx-cache`
-(`--cache-to type=local,dest=/home/runner/.buildx-cache`), a volume of the slot.
-
-Without the socket, the only layer cache that outlives a job is one in a registry
-(`buildah build --layers --cache-to … --cache-from …`).
+(`--cache-to type=local,dest=/home/runner/.buildx-cache`), on the same build cache volume. The
+builder's layers already stay in the module user's Podman storage. Use either the nested `podman
+build` / `buildah` path or the socket path; both survive jobs, and the nested store is available
+without exposing the socket.
 
 ### Android apps
 
@@ -400,7 +430,7 @@ to an empty 0600 file before each GitHub request, so a failed start cannot reuse
 | `state/runner-status.json` | phase, current job, recent jobs | **not included** (transient) |
 | `state/last-error`, `state/jit-status.json` | last error / last registration | **not included** (transient) |
 | `runner-cache` volume | tool cache (`/home/runner/_work/_tool`) | **not included** (cache) |
-| `runner-buildcache` volume | BuildKit cache (`/home/runner/.buildx-cache`) | **not included** (cache) |
+| `runner-buildcache` volume | Build cache of the slot: BuildKit cache export, nested Podman/Buildah images and layers (`containers`), Buildah cache mounts (`tmp`) | **not included** (cache) |
 | `runner-depcache` volume | dependency caches (`/home/runner/.depcache`) | **not included** (cache) |
 
 Slot `N` above 1 has its own `ephemeral-N.env`, `runner-status-N.json`, `last-error-N`,
@@ -417,7 +447,7 @@ so the new instance starts with empty caches.
 | :--- | :--- | :--- | :--- |
 | Tool cache | Node, Python, Go … installed by `setup-*` actions, Android SDK | no | none |
 | Dependency cache | downloads and build caches of package managers, browsers | see below | `dep_cache_max_gb`, default 30 |
-| BuildKit cache | `/home/runner/.buildx-cache` | no | `cache_max_gb`, default 15, per slot |
+| Build cache | `/home/runner/.buildx-cache`: BuildKit export, nested Podman/Buildah images and layers (`containers`), Buildah cache mounts (`tmp`) | no | `cache_max_gb`, default 15, per slot |
 
 The dependency cache is one volume, `runner-depcache`. Its contents are real directories, never links:
 the directories that package managers use at a standard path under `$HOME` are bind-mounted there by
@@ -450,8 +480,10 @@ tool directories are removed, largest first, until it fits. It is never pruned w
 several busy slots it can be over the limit for a while. `0` turns pruning off. At every start, files in the slot's own cache directory that belong to another
 user (a job that ran a tool with `sudo -E`) are given back to the runner. When no job is running, the same
 repair covers all slots and the shared directories; while another slot runs a job, shared root-owned files
-are repaired at the next idle start. The BuildKit cache of a slot is emptied before a job when it exceeds
-`cache_max_gb`. Pruning empties a bind-mounted cache directory instead of removing it.
+are repaired at the next idle start. The build cache of a slot is emptied before a job when it exceeds
+`cache_max_gb`: the BuildKit export, the nested Podman/Buildah images and layers and the Buildah cache
+mounts go, while the `containers` and `tmp` directories stay in place. Pruning empties bind-mounted cache
+directories instead of removing them.
 
 The Settings page shows the size of the three caches. Clear them all and remove dangling container images
 of this module user with the **Clear cache** button or:
@@ -465,7 +497,8 @@ message. Run it again when the runner is idle. The result reports the `tool`, `d
 caches separately. Tagged base images and the runner app image stay cached for fast restarts. Clearing
 keeps the per-slot directories that waiting runner containers have bind-mounted and only empties their
 contents (other cache directories are removed and recreated when needed), so a waiting runner's next job
-works and its writes go to the emptied cache.
+works and its writes go to the emptied cache. The same holds for `containers` and `tmp` of each build
+cache volume.
 
 ## Security
 
@@ -477,7 +510,8 @@ works and its writes go to the emptied cache.
   modified package, build result, browser or tool into a cache, and a later job, for example a release
   build, runs it. Ephemeral containers do not protect against this. Use separate module instances for
   code that you trust differently, limit the runner group to those repositories, and turn the
-  dependency cache off where this matters more than speed.
+  dependency cache off where this matters more than speed. The nested Podman/Buildah store and the
+  Buildah cache mounts also persist in the slot's build cache, as images, layers and cached files.
 - Prefer a **dedicated worker node** with no other sensitive services.
 - **Podman socket exposure is a trust boundary.** With `expose_podman_socket=true`, a workflow can
   control the module user's rootless Podman daemon. That daemon can bind-mount the module state
@@ -533,6 +567,27 @@ remove-module --no-preserve github-runner1
 - **The runner does not start after you add extra packages**: the status shows the message of
   `apt-get`. Use exact Ubuntu 24.04 package names. Installing takes place at every runner start and
   needs the package repositories; a slow or large installation delays the next job.
+- **Large downloads stall or `npm ci` ends with `EIDLETIMEOUT`**: the job's network was using Podman's
+  65520-byte MTU on a node whose links are 1500. The module asks pasta (or slirp4netns, whichever the
+  node has) for a 1500-byte MTU and sets `net.ipv4.tcp_mtu_probing=1` in the job. Nested `podman` and
+  `buildah` reuse that network namespace (`[containers] netns = host` in `/etc/containers/containers.conf`),
+  so they inherit both. A nested container that explicitly selects another network
+  (`--network=pasta` or a bridge network) does not: add `--network=pasta:--mtu,1500` or use
+  `--network=host`. If the job has a non-loopback interface with another MTU, check
+  `/sys/class/net/*/mtu` and `/proc/sys/net/ipv4/tcp_mtu_probing`. On the host, install `passt` or
+  `slirp4netns` and, to help the node's own traffic, set `net.ipv4.tcp_mtu_probing = 1` through
+  `/etc/sysctl.d/`; a newer server with 1500-byte links avoids the cause.
+- **`ETXTBSY` from esbuild or another Node tool during a nested build**: host kernel
+  `5.14.0-611.55.1.el9_7` has a libuv io_uring close race (fixed upstream between 5.15.85 and 5.15.90)
+  and overlayfs writecount races; the job sees a transient "Text file busy" when a binary is executed
+  right after being written. Update the node to a current kernel; until then retry the build step (the
+  persistent build cache makes the retry warm). Do not ignore it: a retry loop hides genuine errors too.
+- **A build still downloads on every job**: check that the workflow did not set `TMPDIR` away from the
+  default, that it did not pass `--root` to `podman`, or that the slot's build cache was not just
+  cleared or pruned over `cache_max_gb`. Builds in different slots do not share images.
+- **`podman --runroot "$XDG_RUNTIME_DIR/..."` failed with permission denied**: `XDG_RUNTIME_DIR` is
+  now set to `/home/runner/.run/user/1000`, a writable 0700 directory of the job. Older releases of the
+  module left it empty; update the module, or use `$RUNNER_TEMP`.
 
 ## Development and testing
 

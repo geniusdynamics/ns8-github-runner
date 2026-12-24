@@ -539,8 +539,11 @@ class RunRunnerTests(unittest.TestCase):
             "EXPOSE_PODMAN_SOCKET": "false",
         }
         cache = "/var/lib/volumes/runner-depcache"
+        bcache = "/var/lib/volumes/runner-buildcache"
+        net = ["--network=pasta:--mtu,1500"]
         args, warnings = self.mod.build_podman_args(
-            env, "/run/user/1005", self.state, {"cpu", "memory"}, depcache=cache)
+            env, "/run/user/1005", self.state, {"cpu", "memory"}, depcache=cache,
+            buildcache=bcache, network=net)
         self.assertEqual(warnings, [])
         self.assertEqual(args[0], "/usr/bin/podman")
         self.assertIn("--userns=keep-id:uid=1000,gid=1000", args)
@@ -555,7 +558,11 @@ class RunRunnerTests(unittest.TestCase):
         self.assertIn("--shm-size=512m", args)
         self.assertIn("--volume=runner-cache:/home/runner/_work/_tool:z", args)
         self.assertIn("--volume=runner-buildcache:/home/runner/.buildx-cache:z", args)
-        self.assertIn("--volume=/home/runner/.local/share/containers", args)
+        # Nested podman and buildah storage is a persistent directory of the
+        # build cache volume, not an unnamed volume that dies with the job
+        self.assertIn("--volume=%s/containers:/home/runner/.local/share/containers:z" % bcache, args)
+        self.assertIn("--network=pasta:--mtu,1500", args)
+        self.assertIn("--sysctl=net.ipv4.tcp_mtu_probing=1", args)
         # Standard cache paths of the slot are real directories bind-mounted
         # from the dependency cache volume: no links for actions/cache to tar
         for source, target in conf.DEPCACHE_BINDS:
@@ -563,7 +570,9 @@ class RunRunnerTests(unittest.TestCase):
         self.assertIn("--volume=%s/slot-1/npm:/home/runner/.npm:z" % cache, args)
         self.assertIn("--volume=%s/slot-1/maven-repository:/home/runner/.m2/repository:z" % cache, args)
         self.assertFalse(any(a.startswith("--security-opt") for a in args))
-        args, _warnings = self.mod.build_podman_args(env, "/run/user/1005", self.state, None, True, depcache=cache)
+        args, _warnings = self.mod.build_podman_args(
+            env, "/run/user/1005", self.state, None, True, depcache=cache,
+            buildcache=bcache, network=net)
         self.assertIn("--security-opt=label=type:container_engine_t", args)
         self.assertIn("--security-opt=label=level:s0", args)
         self.assertEqual(args[-1], "ghcr.io/geniusdynamics/github-runner-app:v1")
@@ -571,14 +580,19 @@ class RunRunnerTests(unittest.TestCase):
         env["EXPOSE_PODMAN_SOCKET"] = "true"
         env["JOB_MEMORY_LIMIT"] = ""
         env["JOB_CPU_LIMIT"] = ""
-        args2, _warnings = self.mod.build_podman_args(env, "/run/user/1005", self.state, depcache=cache)
+        args2, _warnings = self.mod.build_podman_args(
+            env, "/run/user/1005", self.state, depcache=cache, buildcache=bcache, network=net)
         self.assertIn("--volume=/run/user/1005/podman/podman.sock:/var/run/docker.sock", args2)
         self.assertIn("--security-opt=label=disable", args2)
         # No dependency cache without its mount point
         with self.assertRaises(RuntimeError):
-            self.mod.build_podman_args(env, "/run/user/1005", self.state)
+            self.mod.build_podman_args(env, "/run/user/1005", self.state, buildcache=bcache)
+        # The build cache mount point is required too
+        with self.assertRaises(RuntimeError):
+            self.mod.build_podman_args(env, "/run/user/1005", self.state, depcache=cache)
         args2, _warnings = self.mod.build_podman_args(
-            env, "/run/user/1005", self.state, None, True, depcache=cache)
+            env, "/run/user/1005", self.state, None, True, depcache=cache,
+            buildcache=bcache, network=net)
         self.assertEqual([a for a in args2 if a.startswith("--security-opt")], ["--security-opt=label=disable"])
         self.assertIn("--env=DOCKER_HOST=unix:///var/run/docker.sock", args2)
         self.assertFalse(any(a.startswith("--memory=") for a in args2))
@@ -586,35 +600,61 @@ class RunRunnerTests(unittest.TestCase):
 
     def test_args_per_slot(self):
         cache = "/var/lib/volumes/runner-depcache"
+        bcache = "/var/lib/volumes/runner-buildcache-3"
+        net = ["--network=slirp4netns:mtu=1500"]
         env = {"GITHUB_RUNNER_APP_IMAGE": "x"}
-        args, _warnings = self.mod.build_podman_args(env, "/run/user/1", self.state, depcache=cache)
+        args, _warnings = self.mod.build_podman_args(
+            env, "/run/user/1", self.state, depcache=cache, buildcache=bcache, network=net)
         for arg in ("--name=github-runner", "--env=RUNNER_SLOT=1", "--env=RUNNER_SLOTS=1",
                     "--env=DEPENDENCY_CACHE=true", "--env=DEP_CACHE_MAX_GB=30", "--env=EXTRA_PACKAGES=",
                     "--volume=runner-depcache:/home/runner/.depcache:z",
                     "--volume=%s/slot-1/npm:/home/runner/.npm:z" % cache,
-                    "--volume=%s/slot-1/gradle-caches:/home/runner/.gradle/caches:z" % cache):
+                    "--volume=%s/slot-1/gradle-caches:/home/runner/.gradle/caches:z" % cache,
+                    "--volume=%s/containers:/home/runner/.local/share/containers:z" % bcache,
+                    "--network=slirp4netns:mtu=1500",
+                    "--sysctl=net.ipv4.tcp_mtu_probing=1"):
             self.assertIn(arg, args)
         env.update(RUNNER_SLOTS="3", DEPENDENCY_CACHE="false", DEP_CACHE_MAX_GB="0", EXTRA_PACKAGES="ffmpeg,g++")
         with self.assertRaises(RuntimeError):
             # The registration of slot 1 is not for slot 3
-            self.mod.build_podman_args(env, "/run/user/1", self.state, slot=3)
+            self.mod.build_podman_args(env, "/run/user/1", self.state, slot=3,
+                                       buildcache=bcache, network=net)
         (self.state / "ephemeral-3.env").write_text("ENCODED_JIT_CONFIG=def\n")
-        # Without the dependency cache nothing is bind-mounted
-        args, _warnings = self.mod.build_podman_args(env, "/run/user/1", self.state, slot=3)
+        # Without the dependency cache nothing of it is bind-mounted
+        args, _warnings = self.mod.build_podman_args(
+            env, "/run/user/1", self.state, slot=3, buildcache=bcache, network=net)
         for arg in ("--name=github-runner-3", "--env=RUNNER_SLOT=3", "--env=RUNNER_SLOTS=3",
                     "--env=DEPENDENCY_CACHE=false", "--env=DEP_CACHE_MAX_GB=0",
                     "--env=EXTRA_PACKAGES=ffmpeg g++", "--env-file=%s" % (self.state / "ephemeral-3.env"),
                     "--volume=runner-cache-3:/home/runner/_work/_tool:z",
                     "--volume=runner-buildcache-3:/home/runner/.buildx-cache:z",
+                    "--volume=%s/containers:/home/runner/.local/share/containers:z" % bcache,
                     # Always there: it holds the lock file
                     "--volume=runner-depcache:/home/runner/.depcache:z"):
             self.assertIn(arg, args)
         self.assertFalse(any(a.startswith("--volume=%s" % cache) for a in args))
         env["DEPENDENCY_CACHE"] = "true"
-        args, _warnings = self.mod.build_podman_args(env, "/run/user/1", self.state, slot=3, depcache=cache)
+        args, _warnings = self.mod.build_podman_args(
+            env, "/run/user/1", self.state, slot=3, depcache=cache, buildcache=bcache, network=net)
         self.assertIn("--volume=%s/slot-3/npm:/home/runner/.npm:z" % cache, args)
         self.assertIn("--volume=%s/slot-3/gradle-wrapper:/home/runner/.gradle/wrapper:z" % cache, args)
         self.assertNotIn("--volume=%s/slot-1/npm:/home/runner/.npm:z" % cache, args)
+
+    def test_network_args_pick_the_available_rootless_helper(self):
+        none = lambda _name: None  # noqa: E731
+        false = lambda _path: False  # noqa: E731
+        find = lambda wanted: ((lambda name: "/usr/bin/" + name if name == wanted else None))  # noqa: E731
+        self.assertEqual(self.mod.network_args(find=none, exists=false), [])
+        self.assertEqual(self.mod.network_args(find=find("pasta"), exists=false),
+                         ["--network=pasta:--mtu,1500"])
+        self.assertEqual(self.mod.network_args(find=find("slirp4netns"), exists=false),
+                         ["--network=slirp4netns:mtu=1500"])
+        # Pasta wins when both exist; a helper in Podman's directories counts
+        self.assertEqual(self.mod.network_args(find=lambda n: "/x/" + n, exists=false),
+                         ["--network=pasta:--mtu,1500"])
+        self.assertEqual(
+            self.mod.network_args(find=none, exists=lambda p: p == "/usr/libexec/podman/slirp4netns"),
+            ["--network=slirp4netns:mtu=1500"])
 
     def test_invalid_slot_is_refused(self):
         self.assertEqual(self.mod.main(["run-runner.py", "/run/user/1", str(self.state), "9"]), 2)
@@ -622,7 +662,8 @@ class RunRunnerTests(unittest.TestCase):
     def test_limits_need_delegated_controllers(self):
         env = {"GITHUB_RUNNER_APP_IMAGE": "x", "JOB_MEMORY_LIMIT": "4g", "JOB_CPU_LIMIT": "2"}
         args, warnings = self.mod.build_podman_args(
-            env, "/run/user/1", self.state, {"memory", "pids"}, depcache="/dep")
+            env, "/run/user/1", self.state, {"memory", "pids"}, depcache="/dep",
+            buildcache="/bc", network=[])
         self.assertIn("--memory=4g", args)
         self.assertFalse(any(a.startswith("--cpus") for a in args))
         self.assertEqual(warnings, ["cpu_limit_unavailable"])
@@ -633,7 +674,8 @@ class RunRunnerTests(unittest.TestCase):
             self.mod.build_podman_args({"GITHUB_RUNNER_APP_IMAGE": "x"}, "/run/user/1", self.state)
         (self.state / "ephemeral.env").write_text("ENCODED_JIT_CONFIG=abc\n")
         with self.assertRaises(RuntimeError) as ctx:
-            self.mod.build_podman_args({}, "/run/user/1", self.state, depcache="/dep")
+            self.mod.build_podman_args({}, "/run/user/1", self.state, depcache="/dep",
+                                       buildcache="/bc", network=[])
         self.assertIn("GITHUB_RUNNER_APP_IMAGE", str(ctx.exception))
 
 
@@ -770,11 +812,19 @@ class SupervisorTests(unittest.TestCase):
     def script(self, body):
         self.podman.write_text(
             "#!/bin/bash\n"
-            # The dependency cache volume lives in the temp dir of the test
-            'if [ "$1" = volume ] && [ "$2" = inspect ]; then echo "%s/depcache-mp"; exit 0; fi\n'
+            # The cache volumes live in the temp dir of the test
+            'if [ "$1" = volume ] && [ "$2" = inspect ]; then\n'
+            '  case "${!#}" in\n'
+            '    runner-depcache) echo "%s/depcache-mp" ;;\n'
+            '    runner-buildcache) echo "%s/buildcache-mp" ;;\n'
+            '    runner-buildcache-*) echo "%s/buildcache-mp-${!###*-}" ;;\n'
+            '    *) echo "%s/mp-${!#}" ;;\n'
+            '  esac\n'
+            '  exit 0\n'
+            'fi\n'
             '[ "$1" = volume ] && [ "$2" = create ] && exit 0\n'
             '[ "$1" = stop ] && { touch %s/stop; exit 0; }\n%s'
-            % (self.base, self.base, textwrap.dedent(body)))
+            % (self.base, self.base, self.base, self.base, self.base, textwrap.dedent(body)))
         self.podman.chmod(0o755)
 
     def cycle(self, body, slot=1):
@@ -854,17 +904,25 @@ class SupervisorTests(unittest.TestCase):
         """ % self.base, slot=2)
         args = (self.base / "args").read_text().splitlines()
         cache = self.base / "depcache-mp"
+        bvol = self.base / "buildcache-mp-2"
         for source, target in conf.DEPCACHE_BINDS:
             self.assertIn("--volume=%s/slot-2/%s:/home/runner/%s:z" % (cache, source, target), args)
             self.assertTrue((cache / "slot-2" / source).is_dir(), source)
         self.assertIn("--volume=runner-depcache:/home/runner/.depcache:z", args)
-        # Slot 1 has its own directory too
+        # The nested Podman/Buildah store of slot 2 is on its build cache volume
+        self.assertIn("--volume=%s/containers:/home/runner/.local/share/containers:z" % bvol, args)
+        self.assertTrue((bvol / "containers").is_dir())
+        self.assertIn("--sysctl=net.ipv4.tcp_mtu_probing=1", args)
+        # Slot 1 has its own directories too
         self.cycle("""
             printf '%%s\\n' "$@" > %s/args
             exit 1
         """ % self.base, slot=1)
         args = (self.base / "args").read_text().splitlines()
         self.assertIn("--volume=%s/slot-1/npm:/home/runner/.npm:z" % cache, args)
+        self.assertIn("--volume=%s/containers:/home/runner/.local/share/containers:z"
+                      % (self.base / "buildcache-mp"), args)
+        self.assertTrue((self.base / "buildcache-mp" / "containers").is_dir())
 
     def test_no_bind_mounts_without_dependency_cache(self):
         write_env(self.base / "environment", dict(
@@ -876,6 +934,9 @@ class SupervisorTests(unittest.TestCase):
         args = (self.base / "args").read_text().splitlines()
         self.assertFalse(any("/depcache-mp/" in a for a in args))
         self.assertFalse((self.base / "depcache-mp").exists())
+        # The build cache does not depend on the dependency cache setting
+        self.assertIn("--volume=%s/containers:/home/runner/.local/share/containers:z"
+                      % (self.base / "buildcache-mp"), args)
 
     def test_missing_dependency_cache_volume_does_not_start_a_container(self):
         self.podman.write_text("#!/bin/bash\nexit 1\n")
@@ -1245,6 +1306,26 @@ class HostTests(unittest.TestCase):
                      "slot-1/dangling", "slot-1/.hidden-link", "slot-1/yarn"):
             self.assertFalse((dep / gone).exists() or (dep / gone).is_symlink(), gone)
         self.assertTrue((dep / ".lock").exists())
+
+    def test_clear_cache_keeps_build_cache_directories(self):
+        self.slot(1, "idle")
+        build = self.volumes / "runner-buildcache"
+        (build / "containers" / "storage").mkdir(parents=True)
+        (build / "containers" / "storage" / "image").write_text("x")
+        (build / "tmp" / "buildah-cache-1000").mkdir(parents=True)
+        (build / "tmp" / "buildah-cache-1000" / "seed").write_text("x")
+        (build / "tmp" / "leftover").write_text("x")
+        (build / "blob").write_text("x")
+        (build / ".hidden").write_text("x")
+        result = self.action("clear-cache")
+        self.assertIn("runner-buildcache", result["cleared_volumes"])
+        self.assertEqual(result["errors"], [])
+        self.assertTrue((build / "containers").is_dir())
+        self.assertEqual(list((build / "containers").iterdir()), [])
+        self.assertTrue((build / "tmp").is_dir())
+        self.assertEqual(list((build / "tmp").iterdir()), [])
+        for gone in ("blob", ".hidden"):
+            self.assertFalse((build / gone).exists(), gone)
 
     def test_clear_cache_uses_a_named_container(self):
         self.volume("runner-cache")

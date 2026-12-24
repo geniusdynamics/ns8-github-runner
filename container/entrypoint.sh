@@ -25,6 +25,13 @@ fi
 jit_config="${ENCODED_JIT_CONFIG}"
 unset ENCODED_JIT_CONFIG
 
+# Tools and steps expect a private runtime directory. It did not exist in
+# jobs, so podman --runroot "$XDG_RUNTIME_DIR/..." expanded to /... and
+# failed. The container is new, so a private directory is created each job.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/home/runner/.run/user/$(id -u)}"
+mkdir -p "${XDG_RUNTIME_DIR}"
+chmod 0700 "${XDG_RUNTIME_DIR}"
+
 if [[ ! -w /home/runner/_work ]]; then
     echo "ERROR: the work directory /home/runner/_work is not writable by $(id -un)." >&2
     exit 1
@@ -43,8 +50,11 @@ done
 
 prepare_android_sdk
 
-# Prune the persistent BuildKit cache before starting a new job when it
-# exceeds CACHE_MAX_GB (0 disables automatic pruning).
+# Prune the persistent build cache (BuildKit cache export and the nested
+# Podman/Buildah images and layers) before starting a new job when it exceeds
+# CACHE_MAX_GB (0 disables automatic pruning). The `containers` directory is
+# bind-mounted into the container and `tmp` is TMPDIR: keep both directories
+# and empty their contents, so a waiting container keeps valid mounts.
 CACHE_DIR="/home/runner/.buildx-cache"
 CACHE_MAX_GB="${CACHE_MAX_GB:-15}"
 if [[ "${CACHE_MAX_GB}" =~ ^[0-9]+$ ]] && (( CACHE_MAX_GB > 0 )); then
@@ -52,9 +62,35 @@ if [[ "${CACHE_MAX_GB}" =~ ^[0-9]+$ ]] && (( CACHE_MAX_GB > 0 )); then
     CURRENT_KB="$(du -sk "${CACHE_DIR}" 2>/dev/null | awk '{print $1}' || echo 0)"
     CURRENT_KB="${CURRENT_KB:-0}"
     if (( CURRENT_KB > MAX_CACHE_KB )); then
-        echo "Pruning BuildKit cache (${CURRENT_KB} KB > ${MAX_CACHE_KB} KB, limit ${CACHE_MAX_GB} GB)..."
-        find "${CACHE_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+        echo "Pruning build cache (${CURRENT_KB} KB > ${MAX_CACHE_KB} KB, limit ${CACHE_MAX_GB} GB)..."
+        find "${CACHE_DIR}" -mindepth 1 -maxdepth 1 ! -name containers ! -name tmp \
+            -exec rm -rf -- {} +
+        for dir in "${CACHE_DIR}/containers" "${CACHE_DIR}/tmp"; do
+            if [[ -d "${dir}" ]]; then
+                find "${dir}" -mindepth 1 -exec rm -rf -- {} + \
+                    || echo "WARNING: cannot empty ${dir}" >&2
+            fi
+        done
     fi
+fi
+
+# TMPDIR lives on the build cache volume: Buildah keeps --mount=type=cache
+# directories under $TMPDIR/buildah-cache-<uid>/, so they persist for the
+# next job of this slot. Clean up temporary files of earlier jobs, not the
+# Buildah caches.
+BUILD_TMP="${CACHE_DIR}/tmp"
+mkdir -p "${BUILD_TMP}"
+find "${BUILD_TMP}" -mindepth 1 -maxdepth 1 ! -name 'buildah-cache-*' \
+    -exec rm -rf -- {} + || echo "WARNING: cannot clean ${BUILD_TMP}" >&2
+export TMPDIR="${BUILD_TMP}"
+
+# The nested Podman/Buildah store is persistent. Containers of finished jobs
+# would keep names and locks: remove them before the new job, keep images
+# and layers. (buildah has its own container list, outside podman ps.)
+if [[ -d /home/runner/.local/share/containers/storage ]]; then
+    buildah rm --all >/dev/null 2>&1 || true
+    podman container prune -f >/dev/null 2>&1 || true
+    podman network prune -f >/dev/null 2>&1 || true
 fi
 
 # Caches of the package managers, and the lock that protects them while a job
@@ -69,6 +105,9 @@ if ! install_extra_packages; then
     echo "ERROR: cannot install the extra packages: ${EXTRA_PACKAGES}" >&2
     exit 1
 fi
+
+# Keep the Buildah npm cache mount useful from the first image build
+ns8-runner-prepare-build || echo "WARNING: cannot seed the Buildah npm cache" >&2
 
 # When expose_podman_socket is enabled the module mounts its rootless Podman
 # socket as /var/run/docker.sock and sets DOCKER_HOST. Podman has no built-in

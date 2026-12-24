@@ -240,7 +240,7 @@ exec "$@"
         name = "slot-1/bad\n$(touch %s)" % marker
         victim = self.cache / name
         victim.mkdir(parents=True)
-        (victim / "blob").write_bytes(b"x" * (1024 * 1024 + 1))
+        (victim / "blob").write_bytes(b"x" * (2 * 1024 * 1024 + 1))
         self.fake_du()
         proc = self.run_bash("prune_dependency_cache", DEP_CACHE_MAX_GB="1")
         self.assertEqual(proc.returncode, 0, proc.stdout)
@@ -349,11 +349,58 @@ exec "$@"
         self.assertIn(expression.strip("^$"), module)
 
 
+    def test_buildah_npm_cache_is_seeded_only_when_empty(self):
+        tools = Path(self.tmp.name) / "tools"
+        tmp = Path(self.tmp.name) / "buildtmp"
+        tools.mkdir()
+        tmp.mkdir()
+        home = self.home
+        (home / ".npm" / "_cacache").mkdir(parents=True)
+        (home / ".npm" / "_cacache" / "seed").write_text("one")
+        script = ROOT / "container" / "ns8-runner-prepare-build"
+        env = {"PATH": os.environ["PATH"], "HOME": str(home), "TMPDIR": str(tmp)}
+        cache = tmp / ("buildah-cache-%d" % os.getuid()) / "root" / ".npm"
+        run = lambda: subprocess.run(["bash", str(script)], env=env, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, timeout=30)
+        proc = run()
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("Seeded", proc.stdout)
+        self.assertEqual((cache / "_cacache" / "seed").read_text(), "one")
+        # A populated Buildah cache is never overwritten or merged
+        (cache / "_cacache" / "built").write_text("keep")
+        (home / ".npm" / "_cacache" / "new").write_text("two")
+        proc = run()
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("already seeded", proc.stdout)
+        self.assertEqual((cache / "_cacache" / "built").read_text(), "keep")
+        self.assertFalse((cache / "_cacache" / "new").exists())
+        # An absent or empty cache directory is seeded again
+        shutil.rmtree(cache)
+        proc = run()
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertTrue((cache / "_cacache" / "seed").is_file())
+        self.assertTrue((cache / "_cacache" / "new").is_file())
+        self.assertFalse(list(cache.parent.glob(".npm-seed.*")))
+
+    def test_buildah_cache_helper_without_npm_cache(self):
+        tmp = Path(self.tmp.name) / "empty-tmp"
+        tmp.mkdir()
+        script = ROOT / "container" / "ns8-runner-prepare-build"
+        proc = subprocess.run(
+            ["bash", str(script)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            timeout=30, env={"PATH": os.environ["PATH"], "HOME": str(self.home), "TMPDIR": str(tmp)})
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("No npm cache", proc.stdout)
+        self.assertFalse((tmp / ("buildah-cache-%d" % os.getuid())).exists())
+
+
 class ImageTests(unittest.TestCase):
     def test_scripts_are_part_of_the_image(self):
         containerfile = (ROOT / "container" / "Containerfile").read_text()
         for name in ("entrypoint.sh", "caches.sh", "job-started.sh"):
             self.assertRegex(containerfile, r"COPY [^\n]*%s /usr/local/" % re.escape(name))
+        self.assertIn("COPY --chmod=0755 ns8-runner-prepare-build /usr/local/bin/ns8-runner-prepare-build",
+                      containerfile)
 
     def test_cache_mount_points_exist_owned_by_runner(self):
         # Podman would create a missing parent of a bind mount as root, and

@@ -27,7 +27,9 @@ TCP/UDP port, and no authorization to call another module's actions.
   │   └── github-app-setup.json  pending App creation, 0600 (transient)
   └── volumes/
       ├── runner-cache[-N]     tool cache, one per slot (not backed up)
-      ├── runner-buildcache[-N] BuildKit cache, one per slot (not backed up)
+      ├── runner-buildcache[-N] build cache, one per slot (not backed up):
+      │                        BuildKit export, nested podman/buildah
+      │                        storage (containers), Buildah cache (tmp)
       └── runner-depcache      dependency caches, all slots (not backed up)
 ```
 
@@ -84,6 +86,16 @@ Each cycle:
 4. After a job the next cycle starts at once. After a failure the runner is
    removed from GitHub, the last console lines become the error message, and the
    pause doubles from 10 seconds to 5 minutes.
+
+The runner container is started with `--network=pasta:--mtu,1500` when the node
+has pasta, else `--network=slirp4netns:mtu=1500`, and with
+`--sysctl=net.ipv4.tcp_mtu_probing=1`. Podman's rootless default MTU is 65520
+bytes, which made long downloads stall on nodes whose links are 1500. The
+image's `containers.conf` sets `[containers] netns = host` for nested Podman,
+so nested builds and containers share the job network namespace and inherit
+the MTU and sysctl. `XDG_RUNTIME_DIR` is set to `/home/runner/.run/user/<uid>`
+(mode 0700) in the container before `run.sh`; it was missing, and
+`podman --runroot "$XDG_RUNTIME_DIR/..."` failed.
 
 An idle runner is checked on GitHub every ten minutes and replaced when GitHub
 reports it offline or missing twice in a row. The unit has a watchdog, so
@@ -157,6 +169,25 @@ the source instance, which the copy must not remove.
   `setup-*` actions replace a tool directory without any lock.
 - `/home/runner/.buildx-cache` -> `runner-buildcache[-N]`, one per slot: a
   local BuildKit cache export is not safe for two writers.
+  - `containers/` of the volume is bind-mounted at
+    `/home/runner/.local/share/containers`: the nested Podman/Buildah store
+    (images, layers, Buildah cache storage) persists across jobs of the slot
+    instead of living in the container overlay. `prepare_buildcache()` creates
+    it before each start. Before a job the entrypoint removes containers and
+    networks left by earlier jobs (`buildah rm --all`, `podman container prune
+    -f`, `podman network prune -f`) and keeps images and layers; the
+    `containers` directory is kept and emptied when the volume is pruned or
+    cleared, because a waiting container has it mounted.
+  - `tmp/` is `TMPDIR` of the job. Buildah's `--mount=type=cache` directories
+    live in `$TMPDIR/buildah-cache-<uid>/` and therefore persist. The
+    entrypoint removes other temporary files of earlier jobs. On first use
+    `ns8-runner-prepare-build` copies `~/.npm` into
+    `.../buildah-cache-<uid>/root/.npm` only when that directory is absent or
+    empty; a populated Buildah cache is never overwritten (overwriting it
+    made npm fail with EMFILE).
+  - When the volume exceeds `cache_max_gb`, the entrypoint empties the BuildKit
+    export, `containers/` and `tmp/` contents, keeping those directories.
+    `clear-cache` does the same for the build cache volumes of all slots.
 - `/home/runner/.depcache` -> `runner-depcache`, all slots.
   - The standard directories of npm, Maven, Gradle, Cargo, Yarn, node-gyp and
     Electron are real directories inside `slot-N/` of the volume, bind-mounted

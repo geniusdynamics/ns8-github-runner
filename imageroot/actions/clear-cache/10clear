@@ -27,12 +27,19 @@ LOCK_BUSY = 75
 CLEAR_TIMEOUT = 600
 
 # Called with the directories to clear. PREPARE differs per environment.
-# The dependency cache keeps the directories that the waiting runner
-# containers have bind-mounted, and empties their contents: removing a
-# directory a container has mounted makes writes to its mount point fail.
-# Other tools have no such mounts and are removed whole.
+# The dependency cache and build cache volumes keep directories that waiting
+# runner containers have mounted (bind mounts and TMPDIR), and empty their
+# contents: removing a directory a container has mounted makes writes to its
+# mount point fail. Other directories and volumes are removed whole.
 BIND_NAMES = "|".join(source for source, _target in conf.DEPCACHE_BINDS)
 CLEAR = """depcache="$1"; shift
+is_buildcache() {
+    b="${1##*/}"; p="${1%%/*}"; p="${p##*/}"
+    for n in "$b" "$p"; do
+        case "$n" in runner-buildcache|runner-buildcache-[2-8]) return 0 ;; esac
+    done
+    return 1
+}
 for d in "$@"; do
     PREPARE
     ok=1
@@ -55,6 +62,19 @@ for d in "$@"; do
                                 *) rm -rf -- "$sub" || ok=0 ;;
                             esac
                         done
+                    else
+                        rm -rf -- "$entry" || ok=0
+                    fi ;;
+                *) rm -rf -- "$entry" || ok=0 ;;
+            esac
+        done
+    elif is_buildcache "$d"; then
+        for entry in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            case "${entry##*/}" in
+                containers|tmp)
+                    if [ -d "$entry" ] && [ ! -L "$entry" ]; then
+                        find "$entry" -mindepth 1 -exec rm -rf -- {} + || ok=0
                     else
                         rm -rf -- "$entry" || ok=0
                     fi ;;
