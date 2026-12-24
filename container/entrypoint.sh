@@ -67,7 +67,7 @@ if [[ "${CACHE_MAX_GB}" =~ ^[0-9]+$ ]] && (( CACHE_MAX_GB > 0 )); then
             -exec rm -rf -- {} +
         for dir in "${CACHE_DIR}/containers" "${CACHE_DIR}/tmp"; do
             if [[ -d "${dir}" ]]; then
-                find "${dir}" -mindepth 1 -exec rm -rf -- {} + \
+                find "${dir}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + \
                     || echo "WARNING: cannot empty ${dir}" >&2
             fi
         done

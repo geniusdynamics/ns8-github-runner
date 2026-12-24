@@ -1310,7 +1310,8 @@ class HostTests(unittest.TestCase):
     def test_clear_cache_keeps_build_cache_directories(self):
         self.slot(1, "idle")
         build = self.volumes / "runner-buildcache"
-        (build / "containers" / "storage").mkdir(parents=True)
+        (build / "containers" / "storage" / "overlay" / "abc" / "layer").mkdir(parents=True)
+        (build / "containers" / "storage" / "overlay" / "abc" / "layer" / "deep").write_text("x")
         (build / "containers" / "storage" / "image").write_text("x")
         (build / "tmp" / "buildah-cache-1000").mkdir(parents=True)
         (build / "tmp" / "buildah-cache-1000" / "seed").write_text("x")

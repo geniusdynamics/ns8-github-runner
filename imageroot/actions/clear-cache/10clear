@@ -55,7 +55,7 @@ for d in "$@"; do
                             case "${sub##*/}" in
                                 %s)
                                     if [ -d "$sub" ] && [ ! -L "$sub" ]; then
-                                        find "$sub" -mindepth 1 -exec rm -rf -- {} + || ok=0
+                                        find "$sub" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + || ok=0
                                     else
                                         rm -rf -- "$sub" || ok=0
                                     fi ;;
@@ -74,7 +74,7 @@ for d in "$@"; do
             case "${entry##*/}" in
                 containers|tmp)
                     if [ -d "$entry" ] && [ ! -L "$entry" ]; then
-                        find "$entry" -mindepth 1 -exec rm -rf -- {} + || ok=0
+                        find "$entry" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + || ok=0
                     else
                         rm -rf -- "$entry" || ok=0
                     fi ;;
