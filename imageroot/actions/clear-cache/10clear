@@ -36,7 +36,7 @@ CLEAR = """depcache="$1"; shift
 is_buildcache() {
     b="${1##*/}"; p="${1%%/*}"; p="${p##*/}"
     for n in "$b" "$p"; do
-        case "$n" in runner-buildcache|runner-buildcache-[2-8]) return 0 ;; esac
+        case "$n" in runner-buildcache|runner-buildcache-*) return 0 ;; esac
     done
     return 1
 }
@@ -182,8 +182,8 @@ def remove_unused(volumes):
     """Remove the volumes of the slots that are no longer configured."""
     count = conf.display_settings(conf.load_environment(base))["runner_slots"]
     for slot in range(count + 1, conf.MAX_SLOTS + 1):
-        for name in (conf.TOOL_VOLUME, conf.BUILD_VOLUME):
-            vol = conf.slot_volume(name, slot)
+        names = [conf.slot_volume(conf.TOOL_VOLUME, slot)] + conf.build_volume_candidates(slot)
+        for vol in names:
             if vol in volumes:
                 code, _output, detail = run(["podman", "volume", "rm", vol], 60)
                 if code != 0:

@@ -11,4 +11,7 @@
 - /volumes/runner-buildcache
 - /volumes/runner-depcache
 - /volumes/runner-cache-[2-8]
-- /volumes/runner-buildcache-[2-8]
+- /volumes/runner-buildcache-*
+# Fallback volume used when the canonical build cache volume is unusable
+- /volumes/runner-buildcache-recovery
+- /volumes/runner-buildcache-recovery-[2-8]

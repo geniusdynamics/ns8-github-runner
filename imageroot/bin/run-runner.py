@@ -143,14 +143,15 @@ def network_args(find=None, exists=None):
 
 
 def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=False, slot=1,
-                      depcache=None, buildcache=None, network=None):
+                      depcache=None, buildcache=None, build_volume=None, network=None):
     """Return (podman command, warning codes) for one runner container.
 
     depcache and buildcache are the host mount points of runner-depcache and
-    the build cache volume of the slot. The standard dependency cache
-    directories and the nested Podman/Buildah storage are bind-mounted from
-    them, so they stay real directories and outlive the job. network is the
-    list from network_args(), computed here when omitted.
+    the selected build cache volume of the slot (canonical or recovery);
+    build_volume is its name. The standard dependency cache directories and
+    the nested Podman/Buildah storage are bind-mounted from them, so they
+    stay real directories and outlive the job. network is the list from
+    network_args(), computed here when omitted.
     """
     ephemeral = conf.slot_file(state_dir, conf.EPHEMERAL_FILE, slot)
     if not ephemeral.is_file():
@@ -185,7 +186,8 @@ def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=Fal
         # volumes, and a private label (:Z) would take them away from a
         # running job on SELinux nodes.
         "--volume=%s:/home/runner/_work/_tool:z" % conf.slot_volume(conf.TOOL_VOLUME, slot),
-        "--volume=%s:/home/runner/.buildx-cache:z" % conf.slot_volume(conf.BUILD_VOLUME, slot),
+        "--volume=%s:/home/runner/.buildx-cache:z" % (
+            build_volume or conf.slot_volume(conf.BUILD_VOLUME, slot)),
         # Also without dependency cache: it holds the lock that keeps
         # clear-cache away from running jobs
         "--volume=%s:/home/runner/.depcache:z" % conf.DEP_VOLUME,
@@ -568,13 +570,14 @@ class Supervisor:
             if settings["dependency_cache"]:
                 depcache = conf.depcache_mountpoint(PODMAN)
                 conf.prepare_depcache_binds(depcache, self.slot)
-            buildcache = conf.volume_mountpoint(
-                conf.slot_volume(conf.BUILD_VOLUME, self.slot), PODMAN
-            )
-            conf.prepare_buildcache(buildcache)
+            image = str(env.get("GITHUB_RUNNER_APP_IMAGE") or env.get("GITHUB_RUNNER_IMAGE") or "").strip()
+            build_volume, buildcache = conf.prepare_buildcache_volume(self.slot, PODMAN, image)
+            if build_volume != conf.slot_volume(conf.BUILD_VOLUME, self.slot):
+                log("WARNING: using recovery build cache volume %s for slot %d" % (
+                    build_volume, self.slot))
             args, warnings = build_podman_args(
                 env, self.runtime_dir, self.state_dir, delegated_controllers(), selinux_enabled(),
-                self.slot, depcache, buildcache,
+                self.slot, depcache, buildcache, build_volume,
             )
             self.status.update(warnings=warnings)
             for warning in warnings:
