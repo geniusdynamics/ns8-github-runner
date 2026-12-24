@@ -789,8 +789,8 @@ def display_settings(env):
     }
 
 
-def depcache_mountpoint(podman_cmd="podman"):
-    """Return the host mount point of runner-depcache, creating the volume."""
+def volume_mountpoint(volume, podman_cmd="podman"):
+    """Return the host mount point of a named volume, creating the volume."""
     def podman(*args):
         return subprocess.run(
             [podman_cmd] + list(args),
@@ -798,17 +798,35 @@ def depcache_mountpoint(podman_cmd="podman"):
         )
 
     try:
-        proc = podman("volume", "inspect", "--format", "{{.Mountpoint}}", DEP_VOLUME)
+        proc = podman("volume", "inspect", "--format", "{{.Mountpoint}}", volume)
         if proc.returncode != 0:
-            podman("volume", "create", DEP_VOLUME)
-            proc = podman("volume", "inspect", "--format", "{{.Mountpoint}}", DEP_VOLUME)
+            podman("volume", "create", volume)
+            proc = podman("volume", "inspect", "--format", "{{.Mountpoint}}", volume)
     except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError("Cannot prepare the %s volume: %s" % (DEP_VOLUME, exc))
+        raise RuntimeError("Cannot prepare the %s volume: %s" % (volume, exc))
     path = proc.stdout.strip()
     if proc.returncode != 0 or not path:
         raise RuntimeError(
-            "Cannot inspect the %s volume: %s" % (DEP_VOLUME, (proc.stderr or "").strip()[:200])
+            "Cannot inspect the %s volume: %s" % (volume, (proc.stderr or "").strip()[:200])
         )
+    return path
+
+
+def depcache_mountpoint(podman_cmd="podman"):
+    """Return the host mount point of runner-depcache, creating the volume."""
+    return volume_mountpoint(DEP_VOLUME, podman_cmd)
+
+
+def prepare_buildcache(mountpoint):
+    """Create the persistent Podman/Buildah storage directory in a build cache.
+
+    It is bind-mounted at ~/.local/share/containers of the container, so
+    images and layers built by a job stay in the slot's build cache. The
+    directory itself is kept by pruning and clear-cache: a waiting container
+    has it mounted.
+    """
+    path = os.path.join(mountpoint, "containers")
+    os.makedirs(path, exist_ok=True)
     return path
 
 

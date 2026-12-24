@@ -198,6 +198,7 @@ RUN set -eux; \
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY --chmod=0644 caches.sh /usr/local/lib/ns8-runner/caches.sh
 COPY --chmod=0755 job-started.sh /usr/local/lib/ns8-runner/job-started.sh
+COPY --chmod=0755 ns8-runner-prepare-build /usr/local/bin/ns8-runner-prepare-build
 
 # Record what this image contains
 RUN dpkg-query -W -f '${Package}\t${Version}\n' > /usr/local/share/ns8-runner-packages.txt

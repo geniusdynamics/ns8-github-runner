@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+#
+# Copyright (C) 2026 Genius Dynamics
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Seed Buildah's npm cache mount for image builds from the persistent npm
+# cache of the job. A Dockerfile with
+#   RUN --mount=type=cache,target=/root/.npm npm ci
+# reads the directory $TMPDIR/buildah-cache-<uid>/root/.npm. With TMPDIR on
+# the build cache volume it persists between jobs; on the first build it is
+# empty. Copy the npm cache of the runner into it once, while it is absent or
+# empty. Never copy over a populated Buildah cache: overwriting files in use
+# made npm fail with EMFILE.
+#
+# Entrypoint runs this before every job; workflows can run it themselves
+# after populating ~/.npm (it does nothing when the cache is already seeded).
+
+set -euo pipefail
+
+tmp="${TMPDIR:-/home/runner/.buildx-cache/tmp}"
+cache="${tmp}/buildah-cache-$(id -u)/root/.npm"
+npm="${HOME}/.npm"
+
+if [[ -d "${cache}" ]] && [[ -n "$(ls -A "${cache}" 2>/dev/null)" ]]; then
+    echo "Buildah npm cache already seeded: ${cache}"
+    exit 0
+fi
+if [[ ! -d "${npm}" ]] || [[ -z "$(ls -A "${npm}" 2>/dev/null)" ]]; then
+    echo "No npm cache in ${npm} to seed the Buildah cache"
+    exit 0
+fi
+
+mkdir -p "$(dirname "${cache}")"
+if [[ -d "${cache}" && ! -L "${cache}" ]]; then
+    cp -a "${npm}/." "${cache}/"
+else
+    # Copy next to it and rename, so an interrupted seed is never seen as a
+    # populated cache
+    stage="$(mktemp -d "$(dirname "${cache}")/.npm-seed.XXXXXX")"
+    trap 'rm -rf -- "${stage}"' EXIT
+    cp -a "${npm}/." "${stage}/"
+    rm -f -- "${cache}"
+    mv -- "${stage}" "${cache}"
+    trap - EXIT
+fi
+echo "Seeded the Buildah npm cache from ${npm}: ${cache}"

@@ -26,6 +26,7 @@ import collections
 import os
 import queue
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -118,12 +119,38 @@ def selinux_enabled():
     return os.path.exists("/sys/fs/selinux/enforce")
 
 
-def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=False, slot=1, depcache=None):
+def network_args(find=None, exists=None):
+    """Return the rootless network options of the runner container.
+
+    Podman's rootless user-mode network defaults to a 65520-byte MTU on a
+    node whose links are 1500: large downloads stall on PMTU discovery and
+    long HTTP responses hit idle timeouts. Ask pasta or slirp4netns, whichever
+    the node has, for 1500 and let TCP probe the path MTU. Nested podman and
+    buildah in the job share this network namespace (containers.conf sets
+    netns = host), so builds inherit both.
+    """
+    find = find or shutil.which
+    exists = exists or os.path.exists
+    for helper, option in (
+        ("pasta", "pasta:--mtu,1500"),
+        ("slirp4netns", "slirp4netns:mtu=1500"),
+    ):
+        if find(helper) or any(exists(os.path.join(d, helper)) for d in (
+            "/usr/libexec/podman", "/usr/lib/podman", "/usr/bin", "/usr/sbin", "/usr/local/bin",
+        )):
+            return ["--network=%s" % option]
+    return []
+
+
+def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=False, slot=1,
+                      depcache=None, buildcache=None, network=None):
     """Return (podman command, warning codes) for one runner container.
 
-    depcache is the host mount point of runner-depcache, needed when the
-    dependency cache is enabled: the standard cache directories of the slot
-    are bind-mounted from it so they are real directories to every tool.
+    depcache and buildcache are the host mount points of runner-depcache and
+    the build cache volume of the slot. The standard dependency cache
+    directories and the nested Podman/Buildah storage are bind-mounted from
+    them, so they stay real directories and outlive the job. network is the
+    list from network_args(), computed here when omitted.
     """
     ephemeral = conf.slot_file(state_dir, conf.EPHEMERAL_FILE, slot)
     if not ephemeral.is_file():
@@ -162,10 +189,14 @@ def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=Fal
         # Also without dependency cache: it holds the lock that keeps
         # clear-cache away from running jobs
         "--volume=%s:/home/runner/.depcache:z" % conf.DEP_VOLUME,
-        # Image storage of buildah and podman inside the job. It must not be on
-        # the overlay of the container; an unnamed volume goes away with it.
-        "--volume=/home/runner/.local/share/containers",
     ]
+    if not buildcache:
+        raise RuntimeError("The mount point of the build cache volume is missing")
+    # Image storage of buildah and podman inside the job. It must not be on
+    # the overlay of the container; a directory of the build cache volume
+    # keeps the images and layers for the next job of this slot.
+    args.append("--volume=%s:/home/runner/.local/share/containers:z"
+                % os.path.join(buildcache, "containers"))
     if settings["dependency_cache"]:
         if not depcache:
             raise RuntimeError("The mount point of the dependency cache volume is missing")
@@ -191,6 +222,10 @@ def build_podman_args(env, runtime_dir, state_dir, controllers=None, selinux=Fal
     except (TypeError, ValueError):
         shm = conf.DEFAULT_SHM_SIZE_MB
     args.append("--shm-size=%sm" % shm)
+    # A fixed 1500-byte MTU and PMTU probing for the job's network; see
+    # network_args(). A node without either helper keeps Podman's default.
+    args.extend(network_args() if network is None else network)
+    args.append("--sysctl=net.ipv4.tcp_mtu_probing=1")
 
     if conf.parse_bool(env.get("EXPOSE_PODMAN_SOCKET"), False):
         args.extend([
@@ -533,9 +568,13 @@ class Supervisor:
             if settings["dependency_cache"]:
                 depcache = conf.depcache_mountpoint(PODMAN)
                 conf.prepare_depcache_binds(depcache, self.slot)
+            buildcache = conf.volume_mountpoint(
+                conf.slot_volume(conf.BUILD_VOLUME, self.slot), PODMAN
+            )
+            conf.prepare_buildcache(buildcache)
             args, warnings = build_podman_args(
                 env, self.runtime_dir, self.state_dir, delegated_controllers(), selinux_enabled(),
-                self.slot, depcache,
+                self.slot, depcache, buildcache,
             )
             self.status.update(warnings=warnings)
             for warning in warnings:

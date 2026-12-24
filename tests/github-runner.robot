@@ -15,7 +15,7 @@ ${ENCODED_JIT}      TEST-ENCODED-JIT-CONFIG
 ${DEFAULT_LABELS}   self-hosted,linux,x64,ns8
 ${APP_KEY_FILE}     ${CURDIR}/fixtures/test_app_key.pem
 # A release from before job slots, to test the upgrade from it
-${PREVIOUS_IMAGE}   ghcr.io/geniusdynamics/github-runner:1.1.0-testing.1
+${PREVIOUS_IMAGE}   ghcr.io/geniusdynamics/github-runner:1.1.0-testing.2
 ${CALLBACK_URL}     https://node.example.org/cluster-admin/apps/github-runner1/github-app-callback.html
 
 *** Keywords ***
@@ -365,9 +365,16 @@ Check the runner runs jobs one after the other
     Run action    restart-runner
     # The first job also builds images and downloads the Android tools
     ${status} =    Wait Until Keyword Succeeds    150x    2s    Runner has completed jobs    2
-    ${output}  ${rc} =    Execute Command    runagent -m ${module_id} podman run --rm --user=1000 --userns=keep-id:uid=1000,gid=1000 --volume=runner-cache:/data:z --entrypoint cat ${runner_image} /data/build.log
+    ${output}  ${rc} =    Execute Command    runagent -m ${module_id} podman run --rm --user=1000 --userns=keep-id:uid=1000,gid=1000 --volume=runner-cache:/data:z --entrypoint cat ${runner_image} /data/build.log /data/job-env.log /data/store-check.log
     ...    return_rc=True
+    Should Be Equal As Integers    ${rc}  0    ${output}
     Should Contain    ${output}    BUILD-OK    ${output}
+    # The job network, runtime directory and build cache over two jobs
+    Should Contain    ${output}    XDG-OK    ${output}
+    Should Contain    ${output}    TMPDIR-OK    ${output}
+    Should Contain    ${output}    MTU-OK    ${output}
+    Should Contain    ${output}    MTU-PROBING-OK    ${output}
+    Should Contain    ${output}    STORE-OK    ${output}
     Should Be Equal    ${status}[recent_jobs][0][name]    ci probe
     Should Be Equal    ${status}[recent_jobs][0][result]    Succeeded
     Should Be Equal As Integers    ${status}[jobs_failed]    0

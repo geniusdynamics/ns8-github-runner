@@ -168,7 +168,7 @@ prune_dependency_cache() (
         if is_slot_bind_dir "${dir}"; then
             # Keep the directory: a waiting container has it bind-mounted
             echo "Clearing ${dir} (${kb} KB)"
-            if sudo -n find "${dir}" -mindepth 1 -exec rm -rf -- {} +; then
+            if sudo -n find "${dir}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; then
                 total_kb=$(( total_kb - kb ))
             fi
         else
