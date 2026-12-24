@@ -1540,7 +1540,7 @@ class HostTests(unittest.TestCase):
         megabyte = 1024 * 1024
         for name, size in (("runner-cache", 3), ("runner-cache-2", 4), ("runner-cache-5", 5),
                            ("runner-buildcache", 6), ("runner-buildcache-2", 7),
-                           ("runner-buildcache-recovery", 2), ("runner-depcache", 8)):
+                           ("runner-buildcache-recovery", 20), ("runner-depcache", 8)):
             self.volume(name, size * megabyte)
         for slot, when in ((1, "2026-01-01"), (2, "2026-01-02"), (3, "2026-01-03")):
             conf.write_private_json(conf.slot_file(self.base, "jit-status.json", slot),
@@ -1550,7 +1550,11 @@ class HostTests(unittest.TestCase):
                 (self.root / "no-image").touch()
             config = self.action("get-configuration")
             self.assertAlmostEqual(config["tool_cache_mb"], 12, delta=3)
-            self.assertAlmostEqual(config["build_cache_mb"], 15, delta=2)
+            # du -sm rounds each volume up by up to 1 MiB; the build cache has
+            # three volumes: 6 + 7 MiB and the 20 MiB recovery volume. Without
+            # the recovery volume the sum would be about 13-16 MB.
+            self.assertAlmostEqual(config["build_cache_mb"], 33, delta=6)
+            self.assertGreaterEqual(config["build_cache_mb"], 28)
             self.assertAlmostEqual(config["dep_cache_mb"], 8, delta=1)
             self.assertEqual(config["cache_size_mb"],
                              config["tool_cache_mb"] + config["build_cache_mb"] + config["dep_cache_mb"])
